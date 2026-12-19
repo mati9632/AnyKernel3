@@ -332,6 +332,12 @@ jobs:
           if [ -e "$CLANG_BIN/ld.lld" ]; then ln -sf ld.lld "$CLANG_BIN/ld"; else ln -sf /usr/bin/ld "$CLANG_BIN/ld"; fi
           ls -l "$CLANG_BIN/ld"
           sudo ln -sf "$(command -v ld.lld || echo /usr/bin/ld)" /usr/local/bin/ld   
+          PATH="/home/runner/work/AnyKernel3/AnyKernel3/android12-5.10-209/build/build-tools/path/linux-x86:\
+          /home/runner/work/AnyKernel3/AnyKernel3/android12-5.10-209/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:\
+          /home/runner/work/AnyKernel3/AnyKernel3/android12-5.10-209/prebuilts/gas/linux-x86:\
+          /home/runner/work/AnyKernel3/AnyKernel3/android12-5.10-209/out/android12-5.10/common/host_tools:\
+          /usr/bin:/bin:${PATH}"
+          export PATH  
           
       - name: 初始化并同步内核源码
         working-directory: ${{ env.KERNEL_ROOT }}
