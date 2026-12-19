@@ -2092,6 +2092,8 @@ jobs:
             command -v dd
             command -v printf
             command -v ld
+            cd "$KERNEL_ROOT"
+            ./build/build.sh
             
             LOG_DIR="$GITHUB_WORKSPACE/build-logs"
             ATTEMPT_FILE="$LOG_DIR/.compile-attempt"
