@@ -320,7 +320,59 @@ jobs:
           ln -sf /usr/lib/x86_64-linux-gnu/libelf.so /usr/lib/x86_64-linux-gnu/libz.so /tmp/elflib/
           echo "CPATH=/tmp/elfinc" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=/tmp/elflib" >> "$GITHUB_ENV"
-          
+      
+      - name: Fix system PATH in build.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          FILE="$KERNEL_ROOT/build/build.sh"
+
+          if [ ! -f "$FILE" ]; then
+            echo "::error::build.sh not found!"
+            exit 1
+          fi
+
+          python3 - "$FILE" <<'PY'
+          import sys
+          import re
+
+          path = sys.argv[1]
+
+          with open(path, "r") as f:
+              source = f.read()
+
+          matches = list(re.finditer(r'(?m)^PATH=.*$', source))
+
+          if not matches:
+              raise SystemExit("ERROR: PATH assignment not found!")
+
+          match = matches[-1]
+
+          fix = '''
+          export PATH="${PATH}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          '''
+
+          source = (
+              source[:match.end()]
+              + fix
+              + source[match.end():]
+          )
+
+          with open(path, "w") as f:
+              f.write(source)
+
+          print("System PATH successfully restored!")
+          PY
+
+          echo "=== PATH verification ==="
+          grep -n '^PATH=' "$FILE"
+
+          test -x /usr/bin/dd
+          test -x /usr/bin/printf
+
+          echo "System utilities are available."
+
       - name: 初始化并同步内核源码
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
