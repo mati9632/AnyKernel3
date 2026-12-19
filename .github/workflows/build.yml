@@ -393,6 +393,26 @@ jobs:
           echo "REMOTE_BRANCH=$REMOTE_BRANCH" >> $GITHUB_ENV
 
       
+      - name: Export parse-options.c
+        shell: bash
+        run: |
+          FILE="$KERNEL_ROOT/common/tools/lib/subcmd/parse-options.c"
+
+          if [ ! -f "$FILE" ]; then
+            echo "::error::parse-options.c not found!"
+            find "$KERNEL_ROOT" -path '*/parse-options.c' -print
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/debug-source"
+          cp "$FILE" "$GITHUB_WORKSPACE/debug-source/"
+
+      - name: Upload source file
+        uses: actions/upload-artifact@v4
+        with:
+          name: parse-options-source
+          path: debug-source/parse-options.c
+
       - name: Provide ld next to clang
         shell: bash
         run: |
