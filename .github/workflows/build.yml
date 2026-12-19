@@ -2049,13 +2049,17 @@ jobs:
             fi
           fi
     
-      - name: Inspect build.sh PATH
+      
+      - name: Inspect build.sh toolchain
         run: |
-            echo "=== build.sh: PATH and environment ==="
-            grep -n -E 'PATH|export|unset' "$KERNEL_ROOT/build/build.sh"
+          echo "=== HERMETIC_TOOLCHAIN references ==="
+          grep -n -C 8 'HERMETIC_TOOLCHAIN' "$KERNEL_ROOT/build/build.sh"
 
-            echo "=== First 180 lines ==="
-            sed -n '1,180p' "$KERNEL_ROOT/build/build.sh"
+          echo "=== PATH assignments in build configs ==="
+          grep -Rni 'HERMETIC_TOOLCHAIN\|ADDITIONAL_HOST_TOOLS\|PATH=' \
+          "$KERNEL_ROOT/build.config" \
+          "$KERNEL_ROOT/common/build.config"* \
+          "$KERNEL_ROOT/build" 2>/dev/null | head -200
       - name: 编译内核
         id: compile_kernel
         uses: nick-fields/retry@v4
