@@ -321,24 +321,6 @@ jobs:
           echo "CPATH=/tmp/elfinc" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=/tmp/elflib" >> "$GITHUB_ENV"
           
-      - name: Provide ld next to clang
-        run: |
-          echo "PATH=$PATH" | tr ':' '\n' | head -20
-          command -v clang clang-12 ld ld.lld || true
-          CLANG12=$(find "$KERNEL_ROOT" -maxdepth 8 -name clang-12 -path '*/bin/*' 2>/dev/null | head -1)
-          echo "clang-12: $CLANG12"
-          CLANG_BIN=$(dirname "$CLANG12")
-          ls -l "$CLANG_BIN" | grep -E ' (ld|ld\.lld|lld|clang)( |$)' || true
-          if [ -e "$CLANG_BIN/ld.lld" ]; then ln -sf ld.lld "$CLANG_BIN/ld"; else ln -sf /usr/bin/ld "$CLANG_BIN/ld"; fi
-          ls -l "$CLANG_BIN/ld"
-          sudo ln -sf "$(command -v ld.lld || echo /usr/bin/ld)" /usr/local/bin/ld   
-          PATH="/home/runner/work/AnyKernel3/AnyKernel3/android12-5.10-209/build/build-tools/path/linux-x86:\
-          /home/runner/work/AnyKernel3/AnyKernel3/android12-5.10-209/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin:\
-          /home/runner/work/AnyKernel3/AnyKernel3/android12-5.10-209/prebuilts/gas/linux-x86:\
-          /home/runner/work/AnyKernel3/AnyKernel3/android12-5.10-209/out/android12-5.10/common/host_tools:\
-          /usr/bin:/bin:${PATH}"
-          export PATH  
-          
       - name: 初始化并同步内核源码
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
@@ -409,6 +391,47 @@ jobs:
           done
 
           echo "REMOTE_BRANCH=$REMOTE_BRANCH" >> $GITHUB_ENV
+
+      
+      - name: Provide ld next to clang
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Searching for Clang 12..."
+
+          CLANG12=$(find "$KERNEL_ROOT" -maxdepth 8 \
+            -type f -name clang-12 -path '*/bin/*' \
+            2>/dev/null | head -1)
+
+          if [ -z "$CLANG12" ]; then
+            echo "::error::clang-12 not found!"
+            find "$KERNEL_ROOT/prebuilts" \
+              -type f -name 'clang*' 2>/dev/null | head -20
+            exit 1
+          fi
+
+          CLANG_BIN=$(dirname "$CLANG12")
+
+          echo "Found Clang: $CLANG12"
+          echo "Clang directory: $CLANG_BIN"
+
+          if [ -x "$CLANG_BIN/ld.lld" ]; then
+            ln -sfn "$CLANG_BIN/ld.lld" "$CLANG_BIN/ld"
+          elif command -v ld >/dev/null 2>&1; then
+            ln -sfn "$(command -v ld)" "$CLANG_BIN/ld"
+          else
+            echo "::error::No usable linker found!"
+            exit 1
+          fi
+
+          echo "$CLANG_BIN" >> "$GITHUB_PATH"
+
+          echo "=== Linker verification ==="
+          ls -l "$CLANG_BIN/ld"
+          "$CLANG_BIN/ld" --version
+          echo "=== PATH verification ==="
+          command -v ld
 
       - name: 提取实际子版本号
         run: |
