@@ -310,7 +310,17 @@ jobs:
           clone_with_retry https://github.com/ShirkNeko/SukiSU_patch.git SukiSU_patch
           echo "使用当前仓库补丁目录: $ZZH_PATCHES"
           clone_with_retry https://github.com/Numbersf/Action-Build.git Action-Build --depth=1
-
+          
+      - name: Install BTF build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libelf-dev zlib1g-dev dwarves
+          mkdir -p /tmp/elfinc /tmp/elflib
+          ln -sf /usr/include/libelf.h /usr/include/gelf.h /usr/include/nlist.h /tmp/elfinc/
+          ln -sf /usr/lib/x86_64-linux-gnu/libelf.so /usr/lib/x86_64-linux-gnu/libz.so /tmp/elflib/
+          echo "CPATH=/tmp/elfinc" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=/tmp/elflib" >> "$GITHUB_ENV"
+          
       - name: 初始化并同步内核源码
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
