@@ -2081,6 +2081,18 @@ jobs:
           max_attempts: 3
           retry_on: timeout
           command: |
+            # Disable hermetic PATH restriction
+            export HERMETIC_TOOLCHAIN=0
+
+            # Restore standard system paths
+            export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+            echo "=== Build environment ==="
+            echo "HERMETIC_TOOLCHAIN=$HERMETIC_TOOLCHAIN"
+            command -v dd
+            command -v printf
+            command -v ld
+            
             LOG_DIR="$GITHUB_WORKSPACE/build-logs"
             ATTEMPT_FILE="$LOG_DIR/.compile-attempt"
             mkdir -p "$LOG_DIR"
