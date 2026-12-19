@@ -2049,9 +2049,13 @@ jobs:
             fi
           fi
     
-      - name: Locate build.sh
+      - name: Inspect build.sh PATH
         run: |
-         find "$GITHUB_WORKSPACE" -type f -path "*/build/build.sh" -print
+            echo "=== build.sh: PATH and environment ==="
+            grep -n -E 'PATH|export|unset' "$KERNEL_ROOT/build/build.sh"
+
+            echo "=== First 180 lines ==="
+            sed -n '1,180p' "$KERNEL_ROOT/build/build.sh"
       - name: 编译内核
         id: compile_kernel
         uses: nick-fields/retry@v4
