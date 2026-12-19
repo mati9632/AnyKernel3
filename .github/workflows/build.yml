@@ -452,6 +452,54 @@ jobs:
           "$CLANG_BIN/ld" --version
           echo "=== PATH verification ==="
           command -v ld
+      
+      - name: Fix parse-options.c Clang compatibility
+        shell: bash
+        run: |
+          FILE="$KERNEL_ROOT/common/tools/lib/subcmd/parse-options.c"
+
+          if [ ! -f "$FILE" ]; then
+            echo "::error::parse-options.c not found!"
+            exit 1
+          fi
+
+          python3 - "$FILE" <<'PY'
+          import sys
+
+          path = sys.argv[1]
+
+          with open(path, "r") as f:
+              source = f.read()
+
+          old1 = """for (int i = 0; subcommands[i]; i++) {
+          \t\t\tif (i)
+          \t\t\t\tastrcat(&buf, "|");
+          \t\t\tastrcat(&buf, subcommands[i]);
+          \t\t}"""
+
+          new1 = """for (int subcmd_idx = 0; subcommands[subcmd_idx]; subcmd_idx++) {
+          \t\t\tif (subcmd_idx)
+          \t\t\t\tastrcat(&buf, "|");
+          \t\t\tastrcat(&buf, subcommands[subcmd_idx]);
+          \t\t}"""
+
+          old2 = """for (int i = 0; subcommands[i]; i++)
+          \t\t\t\tprintf("%s ", subcommands[i]);"""
+
+          new2 = """for (int subcmd_list_idx = 0; subcommands[subcmd_list_idx]; subcmd_list_idx++)
+          \t\t\t\tprintf("%s ", subcommands[subcmd_list_idx]);"""
+
+          if old1 not in source or old2 not in source:
+              raise SystemExit("ERROR: Expected source code not found!")
+
+          source = source.replace(old1, new1, 1)
+          source = source.replace(old2, new2, 1)
+
+          with open(path, "w") as f:
+              f.write(source)
+
+          print("parse-options.c successfully patched")
+          PY
 
       - name: 提取实际子版本号
         run: |
