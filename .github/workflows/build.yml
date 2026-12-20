@@ -2062,6 +2062,85 @@ jobs:
           "$KERNEL_ROOT/build.config" \
           "$KERNEL_ROOT/common/build.config"* \
           "$KERNEL_ROOT/build" 2>/dev/null | head -200
+          
+- name: 编译内核
+  id: compile_kernel
+  uses: nick-fields/retry@v4
+  with:
+    shell: bash
+    timeout_minutes: 30
+    max_attempts: 3
+    retry_on: timeout
+    command: |
+      export HERMETIC_TOOLCHAIN=0
+      export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+      echo "=== Build environment ==="
+      echo "HERMETIC_TOOLCHAIN=$HERMETIC_TOOLCHAIN"
+      echo "PATH=$PATH"
+      command -v dd
+      command -v printf
+      command -v ld
+
+      LOG_DIR="$GITHUB_WORKSPACE/build-logs"
+      ATTEMPT_FILE="$LOG_DIR/.compile-attempt"
+      mkdir -p "$LOG_DIR"
+
+      ATTEMPT=1
+      if [ -s "$ATTEMPT_FILE" ]; then
+        read -r LAST_ATTEMPT < "$ATTEMPT_FILE"
+        if [[ "$LAST_ATTEMPT" =~ ^[0-9]+$ ]]; then
+          ATTEMPT=$((LAST_ATTEMPT + 1))
+        fi
+      fi
+      echo "$ATTEMPT" > "$ATTEMPT_FILE"
+      LOG_FILE="$LOG_DIR/compile-attempt-${ATTEMPT}.log"
+
+      set -o pipefail
+      set +e
+
+      {
+        echo "编译尝试: $ATTEMPT"
+        echo "开始时间: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+        set -ex
+        cd "$KERNEL_ROOT"
+
+        echo "=== Kernel build configuration ==="
+        echo "HERMETIC_TOOLCHAIN=$HERMETIC_TOOLCHAIN"
+        echo "PATH=$PATH"
+
+        if [ -f ./common/build.config.gki.aarch64 ]; then
+          sed -i 's/BUILD_SYSTEM_DLKM=1/BUILD_SYSTEM_DLKM=0/' ./common/build.config.gki.aarch64
+          sed -i '/MODULES_ORDER=android\/gki_aarch64_modules/d' ./common/build.config.gki.aarch64
+          sed -i '/KMI_SYMBOL_LIST_STRICT_MODE/d' ./common/build.config.gki.aarch64
+        fi
+
+        if [ -f "build/build.sh" ]; then
+          LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 \
+            build/build.sh CC="/usr/bin/ccache clang" || exit 1
+
+          strings "out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist/Image" | grep 'Linux version'
+        else
+          echo "build/build.sh not found"
+          exit 1
+        fi
+
+        echo "当前 KSU 最新提交日期: ${KSU_LATEST_COMMIT_DATE}"
+        echo "当前 SUSFS 最新提交日期: ${SUSFS_LATEST_COMMIT_DATE:-未启用}"
+
+      } 2>&1 | tee "$LOG_FILE"
+
+      BUILD_STATUS=${PIPESTATUS[0]}
+      set -e
+
+      {
+        echo "结束时间: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+        echo "退出码: $BUILD_STATUS"
+      } >> "$LOG_FILE"
+
+      exit "$BUILD_STATUS"
+
       - name: 编译内核
         id: compile_kernel
         uses: nick-fields/retry@v4
