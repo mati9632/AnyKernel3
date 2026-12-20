@@ -1943,17 +1943,7 @@ jobs:
       - name: 配置内核名称
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
-          # Disable hermetic PATH restriction
-          export HERMETIC_TOOLCHAIN=0
-
-          # Restore standard system paths
-          export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
-
-          echo "=== Build environment ==="
-          echo "HERMETIC_TOOLCHAIN=$HERMETIC_TOOLCHAIN"
-          command -v dd
-          command -v printf
-          command -v ld
+          
 
           if [ -f "build/build.sh" ]; then
             sed -i 's/-dirty//' ./common/scripts/setlocalversion
