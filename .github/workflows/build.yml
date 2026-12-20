@@ -2072,6 +2072,7 @@ jobs:
             max_attempts: 3
             retry_on: timeout
             command: |
+            
                 export HERMETIC_TOOLCHAIN=0
                 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
           
@@ -2081,6 +2082,14 @@ jobs:
                 command -v dd
                 command -v printf
                 command -v ld
+
+                echo "=== _setup_env.sh PATH configuration ==="
+                sed -n '85,155p' "$KERNEL_ROOT/build/_setup_env.sh"
+ 
+                echo "=== HERMETIC_TOOLCHAIN configuration ==="
+                grep -n 'HERMETIC_TOOLCHAIN\|ADDITIONAL_HOST_TOOLS' \
+                "$KERNEL_ROOT/common/build.config.common" \
+                "$KERNEL_ROOT/build/_setup_env.sh" || true
           
                 LOG_DIR="$GITHUB_WORKSPACE/build-logs"
                 ATTEMPT_FILE="$LOG_DIR/.compile-attempt"
