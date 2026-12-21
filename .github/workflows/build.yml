@@ -2126,8 +2126,13 @@ jobs:
                   fi
           
                   if [ -f "build/build.sh" ]; then
+                    make_args=(CC="/usr/bin/ccache clang")
+                    if [[ "$CONFIG" == "android12-5.10-209" ]]; then
+                      /usr/bin/pahole --version || exit 1
+                      make_args+=(PAHOLE=/usr/bin/pahole)
+                    fi
                     LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 \
-                      build/build.sh CC="/usr/bin/ccache clang" || exit 1
+                      build/build.sh "${make_args[@]}" || exit 1
           
                     strings "out/${{ inputs.android_version }}-${{ inputs.kernel_version }}/dist/Image" | grep 'Linux version'
                   else
