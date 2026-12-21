@@ -1,4 +1,4 @@
-name: 内核构建 - Android 15 (6.6)
+name: Kernel Build - Android 15 (6.6)
 
 permissions:
   contents: write
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       kernelsu_variant:
-        description: "KernelSU 变体"
+        description: "KernelSU variant"
         required: true
         type: choice
         options:
@@ -17,29 +17,29 @@ on:
           - FinaSU
         default: FinaSU
       build_channel:
-        description: "构建管理器通道"
+        description: "Manager build channel"
         required: false
         type: choice
         options:
-          - "正式 (Release)"
-          - "最新 (HEAD)"
-        default: "正式 (Release)"
+          - "Release"
+          - "HEAD"
+        default: "Release"
       version:
-        description: "自定义内核版本名"
+        description: "Custom kernel version name"
         required: false
         type: string
       build_time:
-        description: "自定义构建时间 (留空=自动获取当前北京时间) (示例 Tue Dec  1 08:10:00 UTC 2026)"
+        description: "Custom build time (leave blank for Beijing time). Example: Tue Dec  1 08:10:00 UTC 2026"
         required: false
         type: string
         default: ""
       use_kpm:
-        description: "KPM 功能（仅SukiSU-Nova支持，开启未修补）"
+        description: "Enable KPM (SukiSU-Nova only, unpatched)"
         required: true
         type: boolean
         default: false
       droidspaces:
-        description: "Droidspaces 容器支持"
+        description: "Droidspaces container support"
         required: false
         type: choice
         options:
@@ -49,59 +49,59 @@ on:
           - "345"
         default: "off"
       artifact_upload_mode:
-        description: "构建产物上传模式"
+        description: "Artifacts to upload"
         required: true
         type: choice
         options:
-          - "仅上传 AnyKernel3.zip"
-          - "上传全部"
-        default: "仅上传 AnyKernel3.zip"
+          - "AnyKernel3.zip only"
+          - "Upload all"
+        default: "AnyKernel3.zip only"
       ksu_mode:
-        description: "KernelSU / SUSFS 模式"
+        description: "KernelSU and SUSFS mode"
         required: true
         type: choice
         options:
-          - "关闭"
-          - "禁用SUSFS"
-          - "禁用KSU"
-        default: "关闭"
+          - "KernelSU + SUSFS"
+          - "Disable SUSFS"
+          - "Disable KSU"
+        default: "KernelSU + SUSFS"
       droidspaces_ntsync:
-        description: "启用 Droidspaces 容器 NTSync 支持（需启用 Droidspaces）"
+        description: "Enable NTSync for Droidspaces (requires Droidspaces)"
         required: false
         type: boolean
         default: false
       use_zram:
-        description: "启用 ZRAM 压缩算法"
+        description: "Enable ZRAM compression"
         required: true
         type: boolean
         default: false
       use_bbg:
-        description: "启用 BBG 基带保护"
+        description: "Enable BBG baseband protection"
         required: true
         type: boolean
         default: false
       use_net_enhance:
-        description: "启用 网络增强 (BBRv3 + IPSet + Qdisc + CIFS)"
+        description: "Enable network features (BBRv3, IPSet, Qdisc and CIFS)"
         required: true
         type: boolean
         default: false
       use_rekernel:
-        description: "启用 Re-Kernel 驱动"
+        description: "Enable the Re-Kernel driver"
         required: false
         type: boolean
         default: false
       use_nomount:
-        description: "启用 NoMount 挂载元模块（需自行刷入配套模块）"
+        description: "Enable NoMount (requires the matching module to be installed separately)"
         required: false
         type: boolean
         default: false
       cve_2026_43499_patch:
-        description: "应用 CVE-2026-43499 rtmutex 修复链"
+        description: "Apply the CVE-2026-43499 rtmutex fixes"
         required: false
         type: boolean
         default: false
       supp_op:
-        description: "启用 一加 骁龙8 Elite/Gen5 支持"
+        description: "Enable OnePlus Snapdragon 8 Elite and Gen 5 support"
         required: false
         type: boolean
         default: false
@@ -111,10 +111,10 @@ on:
         required: true
         type: string
       build_channel:
-        description: "构建通道（从 main.yml 传入；直接触发时取本工作流拉取的管理器来源）"
+        description: "Manager channel from main.yml or the selected manager build for direct runs"
         required: false
         type: string
-        default: "正式 (Release)"
+        default: "Release"
       version:
         required: false
         type: string
@@ -151,7 +151,7 @@ on:
       ksu_mode:
         required: false
         type: string
-        default: "关闭"
+        default: "KernelSU + SUSFS"
       supp_op:
         required: false
         type: boolean
@@ -162,30 +162,30 @@ on:
       artifact_upload_mode:
         required: false
         type: string
-        default: "上传全部"
+        default: "Upload all"
       droidspaces_ntsync:
         required: false
         type: boolean
         default: false
       called_from_main:
-        description: "是否从 main.yml 调用（内部使用）"
+        description: "Called by main.yml (internal)"
         required: false
         type: boolean
         default: false
       ksu_commit:
-        description: "官方最新上传构建的 KernelSU 提交（从 main.yml 传入；直接触发时自动取本工作流拉取的管理器构建）"
+        description: "KernelSU commit matching the official manager build, supplied by main.yml or resolved locally"
         required: false
         type: string
         default: ""
 
       ksu_cert_size:
-        description: "FinaSU 管理器签名证书 DER 尺寸（从 main.yml 传入；直接触发时自动取本工作流拉取的管理器证书）"
+        description: "FinaSU manager certificate size in DER bytes, supplied by main.yml or resolved locally"
         required: false
         type: string
         default: ""
 
       ksu_cert_hash:
-        description: "FinaSU 管理器签名证书 SHA256（从 main.yml 传入；直接触发时自动取本工作流拉取的管理器证书）"
+        description: "FinaSU manager certificate SHA256, supplied by main.yml or resolved locally"
         required: false
         type: string
         default: ""
@@ -194,7 +194,7 @@ jobs:
   build-kernels-a15-6-6:
     name: "6.6.${{ matrix.display_sub || matrix.sub_level }}-${{ matrix.os_patch_level }}"
     needs: get-ksu-manager
-    # 管理器作业被跳过（called_from_main）或失败时不阻塞构建；ksuCommit 为空时回退传入值或 main HEAD
+    # A skipped or failed manager job does not block the build. Fall back to the supplied commit or main HEAD.
     if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
@@ -258,13 +258,13 @@ jobs:
       use_nomount: ${{ inputs.use_nomount || false }}
       cve_2026_43499_patch: ${{ inputs.cve_2026_43499_patch }}
       supp_op: ${{ inputs.supp_op || false }}
-      enable_susfs: ${{ inputs.ksu_mode != '禁用SUSFS' && inputs.ksu_mode != '禁用KSU' }}
+      enable_susfs: ${{ inputs.ksu_mode != 'Disable SUSFS' && inputs.ksu_mode != 'Disable KSU' }}
       ksu_mode: ${{ inputs.ksu_mode }}
       droidspaces: ${{ inputs.droidspaces || 'off' }}
       droidspaces_ntsync: ${{ inputs.droidspaces_ntsync || false }}
       artifact_upload_mode: ${{ inputs.artifact_upload_mode }}
 
-  # 仅在直接触发时运行，从 main.yml 调用时跳过
+  # Fetch the manager only for direct runs.
   get-ksu-manager:
     if: ${{ !inputs.called_from_main }}
     uses: ./.github/workflows/get-manager.yml
@@ -272,7 +272,8 @@ jobs:
     with:
       kernelsu_variant: ${{ inputs.kernelsu_variant }}
       build_channel: ${{ inputs.build_channel }}
-      ksu_mode: ${{ inputs.ksu_mode }}
+      # Translate English selections to the legacy tokens expected by get-manager.yml.
+      ksu_mode: "${{ inputs.ksu_mode == 'Disable KSU' && '\u7981\u7528KSU' || inputs.ksu_mode == 'Disable SUSFS' && '\u7981\u7528SUSFS' || '\u5173\u95ed' }}"
       use_nomount: ${{ inputs.use_nomount || false }}
       use_zram: ${{ inputs.use_zram }}
       use_bbg: ${{ inputs.use_bbg }}
