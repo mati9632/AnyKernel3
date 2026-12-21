@@ -7,6 +7,11 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      enable_btf:
+        description: "Enable BTF (Android 12, GKI 5.10.209 only)"
+        type: boolean
+        required: false
+        default: true
       kernelsu_variant:
         description: "KernelSU 变体"
         required: true
@@ -102,6 +107,11 @@ on:
         default: false
   workflow_call:
     inputs:
+      enable_btf:
+        description: "Enable BTF (Android 12, GKI 5.10.209 only)"
+        type: boolean
+        required: false
+        default: true
       kernelsu_variant:
         required: true
         type: string
@@ -274,6 +284,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     secrets: inherit
     with:
+      enable_btf: ${{ inputs.enable_btf }}
       android_version: "android12"
       kernel_version: "5.10"
       sub_level: ${{ matrix.sub_level }}

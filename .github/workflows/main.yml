@@ -22,6 +22,11 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      enable_btf:
+        description: "Enable BTF (Android 12, GKI 5.10.209 only)"
+        type: boolean
+        required: false
+        default: true
       # ==================== 发布配置 ====================
       release_type:
         description: "发布类型"
@@ -190,6 +195,7 @@ jobs:
     uses: ./.github/workflows/kernel-a12-5-10.yml
     secrets: inherit
     with:
+      enable_btf: ${{ inputs.enable_btf }}
       kernelsu_variant: ${{ inputs.kernelsu_variant }}
       build_channel: ${{ inputs.build_channel }}
       ksu_commit: ${{ needs.get-manager.outputs.ksuCommit }}

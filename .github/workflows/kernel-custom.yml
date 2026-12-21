@@ -7,6 +7,11 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      enable_btf:
+        description: "Enable BTF (Android 12, GKI 5.10.209 only)"
+        type: boolean
+        required: false
+        default: true
       # ==================== 内核版本配置 ====================
       kernel_version:
         description: "内核版本"
@@ -566,6 +571,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     secrets: inherit
     with:
+      enable_btf: ${{ inputs.enable_btf }}
       android_version: ${{ needs.resolve-version.outputs.android_version }}
       kernel_version: ${{ inputs.kernel_version }}
       sub_level: ${{ needs.resolve-version.outputs.sub_level }}
