@@ -2272,6 +2272,16 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           import re
+          # The pinned statistics source declares two unused private counters.
+          # Remove only those exact declarations in this temporary checkout.
+          stats = Path("src/core/statistics.c")
+          code = stats.read_text()
+          for name in ("current_threat_level", "max_threat_level"):
+              decl = f"static atomic_t {name} = ATOMIC_INIT(0);"
+              if code.count(decl) != 1 or code.count(name) != 1:
+                  raise SystemExit(f"Unexpected RootShield counter definition: {name}")
+              code = code.replace(decl, "", 1)
+          stats.write_text(code)
           def table(file,name):
               text=Path("src/monitors/"+file+".c").read_text()
               return re.search(name+r"\[\]\s*=\s*\{([^}]+)\}",text).group(1)
