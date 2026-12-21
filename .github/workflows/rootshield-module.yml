@@ -1,0 +1,277 @@
+name: RootShield - Build KO only (Android 12 GKI 5.10.209)
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_run_id:
+        description: "Run ID from the RootShield kernel build that exported the Kbuild artifact"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  module:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CONFIG: android12-5.10-209
+      KERNEL_ROOT: ${{ github.workspace }}/android12-5.10-209
+      SDK_RUN: ${{ inputs.kernel_run_id }}
+    steps:
+      - name: Verify the source run on this repository's main branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$SDK_RUN" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Use the numeric run ID, not the run number"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SDK_RUN" > "$RUNNER_TEMP/source.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .event == "workflow_dispatch" and .head_branch == "main" and
+            .head_repository.full_name == $repo and .path == ".github/workflows/rootshield.yml"
+          ' "$RUNNER_TEMP/source.json" >/dev/null || { echo "::error::Expected a manual rootshield.yml run on main"; exit 1; }
+
+      - name: Download matching Kbuild environment
+        uses: actions/download-artifact@v5
+        with:
+          name: RootShield-Kbuild-android12-5.10.209
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.kernel_run_id }}
+          path: ${{ runner.temp }}/rs-sdk
+
+      - name: Restore Kbuild and compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libelf-dev libssl-dev libtinfo6 zlib1g-dev dwarves zstd bc flex bison
+          cd "$RUNNER_TEMP/rs-sdk"
+          sha256sum -c SHA256SUMS
+          mkdir -p "$KERNEL_ROOT"
+          tar --zstd --no-same-owner -xf kbuild.tar.zst -C "$KERNEL_ROOT"
+          out="$KERNEL_ROOT/out/android12-5.10/common"
+          cmp release.txt "$out/include/config/kernel.release"
+          test -x "$out/scripts/mod/modpost"
+          grep -qx CONFIG_MODVERSIONS=y "$out/.config"
+          echo "Source run: $SDK_RUN" >> "$GITHUB_STEP_SUMMARY"
+          echo "Target Image SHA256: $(cat Image.sha256)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out pinned RootShield sources
+        uses: actions/checkout@v4
+        with:
+          repository: mati9632/RootShield
+          ref: a484e2f0a09b821a266253f9ac5b32ea18522f8b
+          path: rootshield-source
+          persist-credentials: false
+
+      - name: Build RootShield passive ARM64 module
+        id: rs_module
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$GITHUB_WORKSPACE/rs-result"
+          mkdir -p "$result"
+          exec > >(tee "$result/build.log") 2>&1
+          cd "$GITHUB_WORKSPACE/rootshield-source"
+          git rev-parse HEAD > "$result/rootshield-revision.txt"
+          out="$KERNEL_ROOT/out/android12-5.10/common"
+          bin="$KERNEL_ROOT/prebuilts-master/clang/host/linux-x86/clang-r416183b/bin"
+          export PATH="$bin:$PATH"
+          test -x "$bin/clang"
+          clang --version
+          test -s "$out/Module.symvers"
+          release=$(cat "$out/include/config/kernel.release")
+          echo "Building for $release"
+          [[ "$release" == 5.10.209* && "$CONFIG" == android12-5.10-209 ]]
+          for opt in ARM64 MODULES TRACEPOINTS NETFILTER INET SYSFS; do
+            grep -qx "CONFIG_$opt=y" "$out/.config" || { echo "::error::Missing CONFIG_$opt"; exit 1; }
+          done
+          grep -E '^CONFIG_(ARM64|MODULES|MODVERSIONS|DEBUG_INFO_BTF|LTO_CLANG|CFI_CLANG|TRIM_UNUSED_KSYMS)=' "$out/.config" > "$result/config.txt"
+          for symbol in nf_register_net_hook nf_unregister_net_hook init_net skb_copy_bits register_module_notifier unregister_module_notifier tracepoint_probe_register tracepoint_probe_unregister for_each_kernel_tracepoint synchronize_net; do
+            awk -v sym="$symbol" '$2 == sym {found=1} END {exit !found}' "$out/Module.symvers" || echo "::warning::Symbol not found in Module.symvers: $symbol"
+          done
+          # Only use the statistics component and the original indicator lists.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          def table(file,name):
+              text=Path("src/monitors/"+file+".c").read_text()
+              return re.search(name+r"\[\]\s*=\s*\{([^}]+)\}",text).group(1)
+          ports=[int(x.strip()) for x in table("network_monitor","suspicious_ports").split(",") if x.strip()]
+          paths=re.findall(r'"/[a-zA-Z0-9_./-]+"', table("exec_monitor","suspicious_binaries"))
+          assert len(paths)==10 and len(ports)==7 and all(0<p<65536 for p in ports)
+          Path("indicators.h").write_text("static const char *const rs_paths[] = {"+",".join(paths)+"};\nstatic const unsigned short rs_ports[] = {"+",".join(map(str,ports))+"};\n")
+          PY
+          cat > Kbuild <<'KBUILD'
+          obj-m := rootshield.o
+          rootshield-y := observer.o src/core/statistics.o
+          ccflags-y += -I$(src)/src/include
+          KBUILD
+          cat > observer.c <<'CEND'
+          // SPDX-License-Identifier: GPL-2.0-only
+          // Passive Android adapter for RootShield statistics and indicator lists.
+          #include <linux/module.h>
+          #include <linux/binfmts.h>
+          #include <linux/sched.h>
+          #include <linux/tracepoint.h>
+          #include <linux/netfilter_ipv4.h>
+          #include <linux/netfilter.h>
+          #include <linux/skbuff.h>
+          #include <linux/netdevice.h>
+          #include <linux/ip.h>
+          #include <net/net_namespace.h>
+          #include <net/ip.h>
+          #include "statistics.h"
+          #include "indicators.h"
+
+          static struct tracepoint *exec_tp;
+          static atomic64_t execs = ATOMIC64_INIT(0);
+          static atomic64_t packets = ATOMIC64_INIT(0);
+          static atomic64_t modules = ATOMIC64_INIT(0);
+
+          static int show_counts(char *buf, const struct kernel_param *kp)
+          {
+              return scnprintf(buf, PAGE_SIZE,
+                  "exec=%lld exec_matches=%u ipv4_out=%lld port_matches=%u modules_live=%lld\n",
+                  (long long)atomic64_read(&execs), (unsigned int)atomic_read(&rs_stats.exec_violations),
+                  (long long)atomic64_read(&packets), (unsigned int)atomic_read(&rs_stats.network_violations),
+                  (long long)atomic64_read(&modules));
+          }
+          static const struct kernel_param_ops counters_ops = { .get = show_counts };
+          module_param_cb(counters, &counters_ops, NULL, 0444);
+          MODULE_PARM_DESC(counters, "Aggregate events since load. Matches are not verdicts.");
+
+          static void find_exec(struct tracepoint *tp, void *unused)
+          {
+              if (!strcmp(tp->name, "sched_process_exec"))
+                  exec_tp = tp;
+          }
+
+          static void count_exec(void *unused, struct task_struct *task, pid_t old_pid,
+                                 struct linux_binprm *bprm)
+          {
+              unsigned int i;
+              atomic64_inc(&execs);
+              if (!bprm || !bprm->filename)
+                  return;
+              for (i = 0; i < ARRAY_SIZE(rs_paths); i++)
+                  if (!strcmp(bprm->filename, rs_paths[i])) {
+                      increment_violation("exec");
+                      break;
+                  }
+          }
+
+          static unsigned int count_packet(void *priv, struct sk_buff *skb,
+                                           const struct nf_hook_state *state)
+          {
+              struct iphdr ip;
+              __be16 ports[2];
+              unsigned int i;
+              int offset;
+              if (!skb)
+                  return NF_ACCEPT;
+              atomic64_inc(&packets);
+              offset = skb_network_offset(skb);
+              if (offset < 0 || skb_copy_bits(skb, offset, &ip, sizeof(ip)) ||
+                  ip.version != 4 || ip.ihl < 5 || (ip.frag_off & htons(IP_OFFSET)) ||
+                  (ip.protocol != IPPROTO_TCP && ip.protocol != IPPROTO_UDP) ||
+                  ntohs(ip.tot_len) < ip.ihl * 4 + sizeof(ports) ||
+                  skb_copy_bits(skb, offset + ip.ihl * 4, ports, sizeof(ports)))
+                  return NF_ACCEPT;
+              for (i = 0; i < ARRAY_SIZE(rs_ports); i++)
+                  if (ntohs(ports[1]) == rs_ports[i]) {
+                      increment_violation("network");
+                      break;
+                  }
+              return NF_ACCEPT;
+          }
+
+          static const struct nf_hook_ops monitor = {
+              .hook = count_packet, .pf = NFPROTO_IPV4,
+              .hooknum = NF_INET_LOCAL_OUT, .priority = NF_IP_PRI_FILTER
+          };
+          static int count_module(struct notifier_block *nb, unsigned long state, void *data)
+          {
+              if (state == MODULE_STATE_LIVE)
+                  atomic64_inc(&modules);
+              return NOTIFY_DONE;
+          }
+          static struct notifier_block module_events = { .notifier_call = count_module };
+
+          static int __init observer_start(void)
+          {
+              int ret;
+              init_statistics();
+              for_each_kernel_tracepoint(find_exec, NULL);
+              if (!exec_tp)
+                  return -ENOENT;
+              ret = tracepoint_probe_register(exec_tp, count_exec, NULL);
+              if (ret)
+                  return ret;
+              ret = register_module_notifier(&module_events);
+              if (ret)
+                  goto remove_exec;
+              ret = nf_register_net_hook(&init_net, &monitor);
+              if (!ret) {
+                  pr_info("RootShield: passive ARM64 observer active\n");
+                  return 0;
+              }
+              unregister_module_notifier(&module_events);
+          remove_exec:
+              tracepoint_probe_unregister(exec_tp, count_exec, NULL);
+              tracepoint_synchronize_unregister();
+              return ret;
+          }
+
+          static void __exit observer_stop(void)
+          {
+              nf_unregister_net_hook(&init_net, &monitor);
+              synchronize_net();
+              unregister_module_notifier(&module_events);
+              tracepoint_probe_unregister(exec_tp, count_exec, NULL);
+              tracepoint_synchronize_unregister();
+          }
+          module_init(observer_start);
+          module_exit(observer_stop);
+          MODULE_LICENSE("GPL");
+          MODULE_DESCRIPTION("RootShield ARM64 monitor-only test adapter for Android 12 GKI 5.10.209");
+          MODULE_VERSION("0.1");
+          CEND
+          tar -czf "$result/module-source.tar.gz" Kbuild observer.c indicators.h src/core/statistics.c src/include
+          make -C "$KERNEL_ROOT/common" O="$out" M="$PWD" ARCH=arm64 \
+            LLVM=1 LLVM_IAS=1 CROSS_COMPILE=aarch64-linux-gnu- \
+            CLANG_TRIPLE=aarch64-linux-gnu- PAHOLE=/usr/bin/pahole -j2 modules
+          test -s rootshield.ko
+          export LC_ALL=C
+          readelf -h rootshield.ko > "$result/elf.txt"
+          grep -Eq 'Machine:.*AArch64' "$result/elf.txt"
+          readelf -p .modinfo rootshield.ko > "$result/modinfo.txt"
+          grep -F "vermagic=$release " "$result/modinfo.txt"
+          readelf -Ws rootshield.ko > "$result/symbols.txt"
+          if grep -Eq 'UND[[:space:]]+(send_sig|kill_pid|group_send_sig_info|force_sig|do_exit|send_sig_info)$' "$result/symbols.txt"; then
+            echo "::error::Unexpected signal or process termination dependency"
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/rs-sdk/Image.sha256" "$result/"
+          sha256sum rootshield.ko > "$result/SHA256SUMS"
+          cat "$result/SHA256SUMS" >> "$GITHUB_STEP_SUMMARY"
+          cp rootshield.ko "$result/"
+          echo "RootShield monitor only • $release • ARM64 • no automatic installation" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish rootshield.ko as a single file
+        uses: actions/upload-artifact@v7
+        with:
+          path: rs-result/rootshield.ko
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Publish diagnostics on build failure
+        if: failure() && steps.rs_module.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with:
+          name: RootShield-build-logs
+          path: rs-result/
+          if-no-files-found: warn

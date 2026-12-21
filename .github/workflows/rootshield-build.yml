@@ -2186,6 +2186,54 @@ jobs:
             *.img
           compression-level: 9
 
+      - name: Save prepared GKI files for later module-only builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT"
+          out=out/android12-5.10/common
+          clang=prebuilts-master/clang/host/linux-x86/clang-r416183b
+          test "$CONFIG" = android12-5.10-209
+          grep -qx CONFIG_MODVERSIONS=y "$out/.config"
+          grep -Eq '^5\.10\.209([-+.]|$)' "$out/include/config/kernel.release"
+          for item in .config Module.symvers include/config/auto.conf include/generated/utsrelease.h scripts/mod/modpost scripts/module.lds; do
+            test -s "$out/$item" || { echo "::error::Missing $out/$item"; exit 1; }
+          done
+          test -x "$clang/bin/clang"
+          sdk="$RUNNER_TEMP/rs-sdk"
+          mkdir -p "$sdk"
+          sha256sum out/android12-5.10/dist/Image | cut -d' ' -f1 > "$sdk/Image.sha256"
+          cat "$out/include/config/kernel.release" > "$sdk/release.txt"
+          # Preserve generated host tools, target headers, symbol CRCs and the exact compiler.
+          # Keep Git metadata, signing keys, kernel images and built modules out of this archive.
+          files=(common/Makefile common/Kbuild common/Kconfig common/include common/arch/arm64
+            common/scripts common/tools/include "$out/.config" "$out/Module.symvers"
+            "$out/include" "$out/arch/arm64/include" "$out/scripts" "$clang")
+          for p in common/arch/arm common/tools/arch/arm64/include common/tools/build common/tools/scripts \
+            common/localversion* common/Makefile.* "$out"/localversion* "$out"/vmlinux.symvers \
+            "$out"/tools/objtool "$out"/tools/bpf; do
+            if [[ -e "$p" ]]; then files+=("$p"); fi
+          done
+          tar --exclude-vcs --exclude='*.pem' --exclude='*.key' --exclude='*.ko' \
+            -I 'zstd -T2 -3' -cf "$sdk/kbuild.tar.zst" "${files[@]}"
+          (cd "$sdk" && sha256sum kbuild.tar.zst Image.sha256 release.txt > SHA256SUMS)
+          {
+            echo "### RootShield module build environment"
+            echo "Run ID: $GITHUB_RUN_ID"
+            echo "Kernel: $(cat "$sdk/release.txt")"
+            echo "Image SHA256: $(cat "$sdk/Image.sha256")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish prepared GKI files
+        uses: actions/upload-artifact@v6
+        with:
+          name: RootShield-Kbuild-android12-5.10.209
+          path: ${{ runner.temp }}/rs-sdk/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
+
       - name: Check out pinned RootShield sources
         uses: actions/checkout@v4
         with:
