@@ -2151,6 +2151,47 @@ jobs:
                 exit "$BUILD_STATUS"    
 
     
+      - name: Diagnose GKI 5.10.209 BTF failure
+        if: always() && steps.compile_kernel.outcome == 'failure' && env.CONFIG == 'android12-5.10-209'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          logs="$GITHUB_WORKSPACE/build-logs"
+          mkdir -p "$logs"
+          exec > >(tee "$logs/btf-diagnostics.txt") 2>&1
+          cd "$KERNEL_ROOT"
+          out=out/android12-5.10/common
+          grep -nE 'PAHOLE|pahole|resolve_btfids' common/scripts/link-vmlinux.sh common/Makefile || true
+          grep -E '^(# )?CONFIG_(DEBUG_INFO|LTO|BPF|PAHOLE)' "$out/.config" || true
+          for log in "$logs"/compile-attempt-*.log; do
+            [[ -f "$log" ]] || continue
+            echo "$log"
+            tail -n 15 "$log" | cut -c1-240
+            # Resolve tools against the PATH printed by build.sh without sourcing the log.
+            build_path=$(awk '/^PATH=/{p=substr($0,6)} NR==180{exit} END{print p}' "$log")
+            if [[ -n "$build_path" ]]; then
+              echo "Recorded PATH=$build_path"
+              ( PATH="$build_path"; type -aP pahole dd printf clang ld ) || true
+            fi
+          done
+          for tool in /usr/bin/pahole build/build-tools/path/linux-x86/pahole "$out/host_tools/pahole"; do
+            [[ -x "$tool" ]] || continue
+            readlink -f "$tool"
+            "$tool" --version || true
+          done
+          for obj in "$out/vmlinux" "$out/.tmp_vmlinux.btf" "$out/.btf.vmlinux.bin.o"; do
+            if [[ ! -s "$obj" ]]; then
+              echo "Missing or empty $obj"
+              continue
+            fi
+            echo "$obj"
+            readelf -SW "$obj" | grep -E '[.]BTF|[.]debug_info' || true
+            if [[ -x /usr/bin/pahole ]]; then
+              timeout 20 /usr/bin/pahole -F btf -C xdp_buff "$obj" 2>&1 | head -n 40 || true
+            fi
+          done
+
       - name: 整理编译失败日志
         if: ${{ always() && steps.compile_kernel.outcome == 'failure' }}
         env:
