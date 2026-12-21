@@ -89,7 +89,7 @@ jobs:
             grep -qx "CONFIG_$opt=y" "$out/.config" || { echo "::error::Missing CONFIG_$opt"; exit 1; }
           done
           grep -E '^CONFIG_(ARM64|MODULES|MODVERSIONS|DEBUG_INFO_BTF|LTO_CLANG|CFI_CLANG|TRIM_UNUSED_KSYMS)=' "$out/.config" > "$result/config.txt"
-          for symbol in nf_register_net_hook nf_unregister_net_hook init_net skb_copy_bits register_module_notifier unregister_module_notifier tracepoint_probe_register tracepoint_probe_unregister for_each_kernel_tracepoint synchronize_net; do
+          for symbol in nf_register_net_hook nf_unregister_net_hook init_net skb_copy_bits register_module_notifier unregister_module_notifier tracepoint_probe_register tracepoint_probe_unregister for_each_kernel_tracepoint synchronize_net ktime_get_real_seconds __get_task_comm; do
             awk -v sym="$symbol" '$2 == sym {found=1} END {exit !found}' "$out/Module.symvers" || echo "::warning::Symbol not found in Module.symvers: $symbol"
           done
           # Only use the statistics component and the original indicator lists.
@@ -136,6 +136,78 @@ jobs:
           #include "statistics.h"
           #include "indicators.h"
 
+          #include <linux/cred.h>
+          #include <linux/timekeeping.h>
+          #include <linux/spinlock.h>
+          #include <net/sock.h>
+
+          /* Fixed slots, 32 per sysfs file. Sequence IDs allow ordering across reads. */
+          #define RS_CAP 256
+          #define RS_PAGE 32
+          struct rs_record {
+              u64 seq;
+              s64 seconds;
+              u32 pid, uid;
+              unsigned int port;
+              char kind;
+              char name[24];
+          };
+          static struct rs_record rs_ring[RS_CAP];
+          static DEFINE_SPINLOCK(rs_lock);
+          static u64 rs_seq;
+
+          static void rs_append(char kind, const char *name, u32 pid, u32 uid, unsigned int port)
+          {
+              struct rs_record entry = { .kind = kind, .pid = pid, .uid = uid, .port = port };
+              unsigned long flags;
+              unsigned int i;
+              for (i = 0; i < sizeof(entry.name)-1 && name[i]; i++) {
+                  unsigned char c = name[i];
+                  entry.name[i] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                   (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                                   c == ':' || c == '_') ? c : '_';
+              }
+              if (!i)
+                  entry.name[0] = '_';
+              entry.seconds = ktime_get_real_seconds();
+              spin_lock_irqsave(&rs_lock, flags);
+              entry.seq = ++rs_seq;
+              rs_ring[(entry.seq - 1) % RS_CAP] = entry;
+              spin_unlock_irqrestore(&rs_lock, flags);
+          }
+
+          static int rs_read_page(char *buf, unsigned int page)
+          {
+              unsigned int i;
+              int len = 0;
+              for (i = page * RS_PAGE; i < (page+1) * RS_PAGE; i++) {
+                  unsigned long flags;
+                  struct rs_record entry;
+                  spin_lock_irqsave(&rs_lock, flags);
+                  entry = rs_ring[i];
+                  spin_unlock_irqrestore(&rs_lock, flags);
+                  if (entry.seq)
+                      len += scnprintf(buf + len, PAGE_SIZE - len, "%llu %lld %c %u %u %u %s\n",
+                                       (unsigned long long)entry.seq, (long long)entry.seconds,
+                                       entry.kind, entry.pid, entry.uid, entry.port, entry.name);
+              }
+              return len;
+          }
+
+          #define RS_EVENTS(N) \
+              static int rs_get##N(char *buf, const struct kernel_param *kp) \
+              { return rs_read_page(buf, N); } \
+              static const struct kernel_param_ops rs_ops##N = { .get = rs_get##N }; \
+              module_param_cb(events##N, &rs_ops##N, NULL, 0400)
+          RS_EVENTS(0);
+          RS_EVENTS(1);
+          RS_EVENTS(2);
+          RS_EVENTS(3);
+          RS_EVENTS(4);
+          RS_EVENTS(5);
+          RS_EVENTS(6);
+          RS_EVENTS(7);
+
           static struct tracepoint *exec_tp;
           static atomic64_t execs = ATOMIC64_INIT(0);
           static atomic64_t packets = ATOMIC64_INIT(0);
@@ -163,14 +235,19 @@ jobs:
                                  struct linux_binprm *bprm)
           {
               unsigned int i;
+              char comm[TASK_COMM_LEN];
+              bool matched = false;
               atomic64_inc(&execs);
               if (!bprm || !bprm->filename)
                   return;
               for (i = 0; i < ARRAY_SIZE(rs_paths); i++)
                   if (!strcmp(bprm->filename, rs_paths[i])) {
+                      matched = true;
                       increment_violation("exec");
                       break;
                   }
+              get_task_comm(comm, task);
+              rs_append(matched ? 'X' : 'E', comm, task->pid, __kuid_val(current_uid()), 0);
           }
 
           static unsigned int count_packet(void *priv, struct sk_buff *skb,
@@ -192,7 +269,11 @@ jobs:
                   return NF_ACCEPT;
               for (i = 0; i < ARRAY_SIZE(rs_ports); i++)
                   if (ntohs(ports[1]) == rs_ports[i]) {
+                      u32 uid = (u32)-1;
+                      if (state && state->sk && sk_fullsock(state->sk))
+                          uid = __kuid_val(READ_ONCE(state->sk->sk_uid));
                       increment_violation("network");
+                      rs_append('P', ip.protocol == IPPROTO_TCP ? "TCP" : "UDP", 0, uid, rs_ports[i]);
                       break;
                   }
               return NF_ACCEPT;
@@ -204,8 +285,11 @@ jobs:
           };
           static int count_module(struct notifier_block *nb, unsigned long state, void *data)
           {
-              if (state == MODULE_STATE_LIVE)
+              if (state == MODULE_STATE_LIVE) {
+                  struct module *mod = data;
                   atomic64_inc(&modules);
+                  rs_append('M', mod->name, current->pid, __kuid_val(current_uid()), 0);
+              }
               return NOTIFY_DONE;
           }
           static struct notifier_block module_events = { .notifier_call = count_module };
@@ -225,7 +309,7 @@ jobs:
                   goto remove_exec;
               ret = nf_register_net_hook(&init_net, &monitor);
               if (!ret) {
-                  pr_info("RootShield: passive ARM64 observer active\n");
+                  pr_info("RootShield: passive ARM64 observer active (1.2, 256 events)\n");
                   return 0;
               }
               unregister_module_notifier(&module_events);
@@ -247,7 +331,7 @@ jobs:
           module_exit(observer_stop);
           MODULE_LICENSE("GPL");
           MODULE_DESCRIPTION("RootShield ARM64 monitor-only test adapter for Android 12 GKI 5.10.209");
-          MODULE_VERSION("0.1");
+          MODULE_VERSION("1.2");
           CEND
           tar -czf "$result/module-source.tar.gz" Kbuild observer.c indicators.h src/core/statistics.c src/include
           make -C "$KERNEL_ROOT/common" O="$out" M="$PWD" ARCH=arm64 \
@@ -259,6 +343,7 @@ jobs:
           grep -Eq 'Machine:.*AArch64' "$result/elf.txt"
           readelf -p .modinfo rootshield.ko > "$result/modinfo.txt"
           grep -F "vermagic=$release " "$result/modinfo.txt"
+          grep -F 'version=1.2' "$result/modinfo.txt"
           readelf -Ws rootshield.ko > "$result/symbols.txt"
           if grep -Eq 'UND[[:space:]]+(send_sig|kill_pid|group_send_sig_info|force_sig|do_exit|send_sig_info)$' "$result/symbols.txt"; then
             echo "::error::Unexpected signal or process termination dependency"
@@ -285,3 +370,4 @@ jobs:
           name: RootShield-build-logs
           path: rs-result/
           if-no-files-found: warn
+
