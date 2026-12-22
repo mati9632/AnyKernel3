@@ -2,6 +2,12 @@ name: RootShield - Build KO only (Android 12 GKI 5.10.209)
 on:
   workflow_dispatch:
     inputs:
+      log_depth:
+        description: "Entries per event ring (module notifications always retain 64)"
+        required: true
+        type: choice
+        default: '256'
+        options: ['64', '128', '256', '512', '1024']
       kernel_run_id:
         description: "Run ID from the RootShield kernel build that exported the Kbuild artifact"
         required: true
@@ -18,6 +24,7 @@ jobs:
     env:
       CONFIG: android12-5.10-209
       KERNEL_ROOT: ${{ github.workspace }}/android12-5.10-209
+      LOG_DEPTH: ${{ inputs.log_depth }}
       SDK_RUN: ${{ inputs.kernel_run_id }}
     steps:
       - name: Verify the source run on this repository's main branch
@@ -119,6 +126,10 @@ jobs:
           rootshield-y := observer.o src/core/statistics.o
           ccflags-y += -I$(src)/src/include
           KBUILD
+          case "${LOG_DEPTH:-256}" in
+            64|128|256|512|1024) echo "ccflags-y += -DRS_CAP=${LOG_DEPTH:-256}" >> Kbuild ;;
+            *) echo "::error::Unsupported log depth"; exit 1 ;;
+          esac
           probes=enabled
           grep -qx 'CONFIG_KPROBES=y' "$out/.config" || probes=disabled
           for sym in register_kprobe unregister_kprobe; do
@@ -137,7 +148,7 @@ jobs:
           else
             echo "::warning::Kprobes unavailable. Syscall and file observers will report disabled."
           fi
-          echo "RootShield 1.9 • VFS build support $vfs • native syscall build support $probes • verify registration on device" >> "$GITHUB_STEP_SUMMARY"
+          echo "RootShield 2.0 • VFS build support $vfs • native syscall build support $probes • verify registration on device" >> "$GITHUB_STEP_SUMMARY"
           cat > observer.c <<'CEND'
           // SPDX-License-Identifier: GPL-2.0-only
           // Passive Android adapter for RootShield statistics and indicator lists.
@@ -163,6 +174,12 @@ jobs:
           /* Fixed passive policies. Sliding monotonic windows, separate for each UID.
            * A saturated set drops new keys, never changes the observed operation. */
           #include <linux/timekeeping.h>
+          #ifndef RS_CAP
+          #define RS_CAP 256
+          #endif
+          #if RS_CAP != 64 && RS_CAP != 128 && RS_CAP != 256 && RS_CAP != 512 && RS_CAP != 1024
+          #error Invalid RS_CAP
+          #endif
           enum rs_rule_id {
               RS_PATH_HITS, RS_PORT_HITS, RS_FORK_RATE, RS_HOSTS_WRITE,
               RS_TRACE_RATE, RS_MODULE_LOAD, RS_LARGE_ALLOC, RS_EXEC_PAGES, RS_POLICY_COUNT
@@ -184,7 +201,7 @@ jobs:
               u32 rule, uid, pid;
           };
           static struct rs_window18 rs_windows[RS_POLICY_COUNT][RS_SETS18][RS_WAYS18];
-          static struct rs_notice18 rs_notices[256];
+          static struct rs_notice18 rs_notices[RS_CAP];
           static u64 rs_seen18[RS_POLICY_COUNT], rs_hits18[RS_POLICY_COUNT];
           static u64 rs_alert_seq, rs_untracked;
           static DEFINE_SPINLOCK(rs_policy_lock);
@@ -246,7 +263,7 @@ jobs:
           }
 
           /* Fixed slots, 32 per sysfs file. Sequence IDs allow ordering across reads. */
-          #define RS_CAP 256
+
           #define RS_PAGE 32
           struct rs_record {
               u64 seq;
@@ -284,6 +301,8 @@ jobs:
           {
               unsigned int i;
               int len = 0;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_seq) <= page * 32)
+                  return 0;
               for (i = page * RS_PAGE; i < (page+1) * RS_PAGE; i++) {
                   unsigned long flags;
                   struct rs_record entry;
@@ -311,6 +330,34 @@ jobs:
           RS_EVENTS(5);
           RS_EVENTS(6);
           RS_EVENTS(7);
+          #if RS_CAP >= 512
+          RS_EVENTS(8);
+          RS_EVENTS(9);
+          RS_EVENTS(10);
+          RS_EVENTS(11);
+          RS_EVENTS(12);
+          RS_EVENTS(13);
+          RS_EVENTS(14);
+          RS_EVENTS(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_EVENTS(16);
+          RS_EVENTS(17);
+          RS_EVENTS(18);
+          RS_EVENTS(19);
+          RS_EVENTS(20);
+          RS_EVENTS(21);
+          RS_EVENTS(22);
+          RS_EVENTS(23);
+          RS_EVENTS(24);
+          RS_EVENTS(25);
+          RS_EVENTS(26);
+          RS_EVENTS(27);
+          RS_EVENTS(28);
+          RS_EVENTS(29);
+          RS_EVENTS(30);
+          RS_EVENTS(31);
+          #endif
 
           static struct tracepoint *exec_tp;
           static atomic64_t execs = ATOMIC64_INIT(0);
@@ -354,36 +401,6 @@ jobs:
               if (matched)
                   rs_evaluate(RS_PATH_HITS, __kuid_val(current_uid()), task->tgid);
               rs_append(matched ? 'X' : 'E', comm, task->pid, __kuid_val(current_uid()), 0);
-          }
-
-          static unsigned int count_packet(void *priv, struct sk_buff *skb,
-                                           const struct nf_hook_state *state)
-          {
-              struct iphdr ip;
-              __be16 ports[2];
-              unsigned int i;
-              int offset;
-              if (!skb)
-                  return NF_ACCEPT;
-              atomic64_inc(&packets);
-              offset = skb_network_offset(skb);
-              if (offset < 0 || skb_copy_bits(skb, offset, &ip, sizeof(ip)) ||
-                  ip.version != 4 || ip.ihl < 5 || (ip.frag_off & htons(IP_OFFSET)) ||
-                  (ip.protocol != IPPROTO_TCP && ip.protocol != IPPROTO_UDP) ||
-                  ntohs(ip.tot_len) < ip.ihl * 4 + sizeof(ports) ||
-                  skb_copy_bits(skb, offset + ip.ihl * 4, ports, sizeof(ports)))
-                  return NF_ACCEPT;
-              for (i = 0; i < ARRAY_SIZE(rs_ports); i++)
-                  if (ntohs(ports[1]) == rs_ports[i]) {
-                      u32 uid = (u32)-1;
-                      if (state && state->sk && sk_fullsock(state->sk))
-                          uid = __kuid_val(READ_ONCE(state->sk->sk_uid));
-                      increment_violation("network");
-                      rs_evaluate(RS_PORT_HITS, uid, 0);
-                      rs_append('P', ip.protocol == IPPROTO_TCP ? "TCP" : "UDP", 0, uid, rs_ports[i]);
-                      break;
-                  }
-              return NF_ACCEPT;
           }
 
           /* 32 buckets x 8 permanent slots. No allocation in packet callbacks.
@@ -482,6 +499,32 @@ jobs:
           RS_USAGE(15);
           RS_USAGE(16);
 
+          static unsigned int count_packet(struct sk_buff *skb, u32 uid, int offset)
+          {
+              struct iphdr ip;
+              __be16 ports[2];
+              unsigned int i;
+              atomic64_inc(&packets);
+              if (offset < 0 || skb_copy_bits(skb, offset, &ip, sizeof(ip))) {
+                  rs_account(uid, true, false, 0, skb->len);
+                  return NF_ACCEPT;
+              }
+              rs_account(uid, true, false, ip.protocol, skb->len);
+              if (ip.version != 4 || ip.ihl < 5 || (ip.frag_off & htons(IP_OFFSET)) ||
+                  (ip.protocol != IPPROTO_TCP && ip.protocol != IPPROTO_UDP) ||
+                  ntohs(ip.tot_len) < ip.ihl * 4 + sizeof(ports) ||
+                  skb_copy_bits(skb, offset + ip.ihl * 4, ports, sizeof(ports)))
+                  return NF_ACCEPT;
+              for (i = 0; i < ARRAY_SIZE(rs_ports); i++)
+                  if (ntohs(ports[1]) == rs_ports[i]) {
+                      increment_violation("network");
+                      rs_evaluate(RS_PORT_HITS, uid, 0);
+                      rs_append('P', ip.protocol == IPPROTO_TCP ? "TCP" : "UDP", 0, uid, rs_ports[i]);
+                      break;
+                  }
+              return NF_ACCEPT;
+          }
+
           static unsigned int rs_traffic(void *priv, struct sk_buff *skb,
                                          const struct nf_hook_state *state)
           {
@@ -498,11 +541,12 @@ jobs:
               if (sk && sk_fullsock(sk))
                   uid = __kuid_val(READ_ONCE(sk->sk_uid));
               offset = skb_network_offset(skb);
+              if (tx && !v6)
+                  return count_packet(skb, uid, offset);
               if (offset >= 0 && (unsigned int)offset < skb->len)
                   skb_copy_bits(skb, offset + (v6 ? 6 : 9), &proto, 1);
               rs_account(uid, tx, v6, proto, skb->len);
-              if (tx && !v6)
-                  return count_packet(priv, skb, state);
+
               return NF_ACCEPT;
           }
 
@@ -557,6 +601,8 @@ jobs:
           {
               unsigned int i;
               int len = 0;
+              if (page >= 64 / 32 || READ_ONCE(rs_seq19) <= page * 32)
+                  return 0;
               for (i = page * 32; i < (page+1) * 32; i++) {
                   struct rs_change19 e;
                   unsigned long flags;
@@ -613,7 +659,7 @@ jobs:
               unsigned int rule;
               char comm[TASK_COMM_LEN];
           };
-          static struct rs_file_item rs_files[256];
+          static struct rs_file_item rs_files[RS_CAP];
           #ifdef RS_VFS
           static const struct rs_rule {
               const char *path;
@@ -798,6 +844,8 @@ jobs:
           {
               int len = 0;
               unsigned int i;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_file_seq) <= page * 32)
+                  return 0;
               for (i = page * 32; i < (page+1) * 32; i++) {
                   struct rs_file_item e;
                   unsigned long flags;
@@ -835,6 +883,82 @@ jobs:
           static int rs_fs7(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 7); }
           static const struct kernel_param_ops rs_fs7_ops = { .get = rs_fs7 };
           module_param_cb(files7, &rs_fs7_ops, NULL, 0400);
+          #if RS_CAP >= 512
+          static int rs_fs8(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 8); }
+          static const struct kernel_param_ops rs_fs8_ops = { .get = rs_fs8 };
+          module_param_cb(files8, &rs_fs8_ops, NULL, 0400);
+          static int rs_fs9(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 9); }
+          static const struct kernel_param_ops rs_fs9_ops = { .get = rs_fs9 };
+          module_param_cb(files9, &rs_fs9_ops, NULL, 0400);
+          static int rs_fs10(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 10); }
+          static const struct kernel_param_ops rs_fs10_ops = { .get = rs_fs10 };
+          module_param_cb(files10, &rs_fs10_ops, NULL, 0400);
+          static int rs_fs11(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 11); }
+          static const struct kernel_param_ops rs_fs11_ops = { .get = rs_fs11 };
+          module_param_cb(files11, &rs_fs11_ops, NULL, 0400);
+          static int rs_fs12(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 12); }
+          static const struct kernel_param_ops rs_fs12_ops = { .get = rs_fs12 };
+          module_param_cb(files12, &rs_fs12_ops, NULL, 0400);
+          static int rs_fs13(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 13); }
+          static const struct kernel_param_ops rs_fs13_ops = { .get = rs_fs13 };
+          module_param_cb(files13, &rs_fs13_ops, NULL, 0400);
+          static int rs_fs14(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 14); }
+          static const struct kernel_param_ops rs_fs14_ops = { .get = rs_fs14 };
+          module_param_cb(files14, &rs_fs14_ops, NULL, 0400);
+          static int rs_fs15(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 15); }
+          static const struct kernel_param_ops rs_fs15_ops = { .get = rs_fs15 };
+          module_param_cb(files15, &rs_fs15_ops, NULL, 0400);
+          #endif
+          #if RS_CAP >= 1024
+          static int rs_fs16(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 16); }
+          static const struct kernel_param_ops rs_fs16_ops = { .get = rs_fs16 };
+          module_param_cb(files16, &rs_fs16_ops, NULL, 0400);
+          static int rs_fs17(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 17); }
+          static const struct kernel_param_ops rs_fs17_ops = { .get = rs_fs17 };
+          module_param_cb(files17, &rs_fs17_ops, NULL, 0400);
+          static int rs_fs18(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 18); }
+          static const struct kernel_param_ops rs_fs18_ops = { .get = rs_fs18 };
+          module_param_cb(files18, &rs_fs18_ops, NULL, 0400);
+          static int rs_fs19(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 19); }
+          static const struct kernel_param_ops rs_fs19_ops = { .get = rs_fs19 };
+          module_param_cb(files19, &rs_fs19_ops, NULL, 0400);
+          static int rs_fs20(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 20); }
+          static const struct kernel_param_ops rs_fs20_ops = { .get = rs_fs20 };
+          module_param_cb(files20, &rs_fs20_ops, NULL, 0400);
+          static int rs_fs21(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 21); }
+          static const struct kernel_param_ops rs_fs21_ops = { .get = rs_fs21 };
+          module_param_cb(files21, &rs_fs21_ops, NULL, 0400);
+          static int rs_fs22(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 22); }
+          static const struct kernel_param_ops rs_fs22_ops = { .get = rs_fs22 };
+          module_param_cb(files22, &rs_fs22_ops, NULL, 0400);
+          static int rs_fs23(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 23); }
+          static const struct kernel_param_ops rs_fs23_ops = { .get = rs_fs23 };
+          module_param_cb(files23, &rs_fs23_ops, NULL, 0400);
+          static int rs_fs24(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 24); }
+          static const struct kernel_param_ops rs_fs24_ops = { .get = rs_fs24 };
+          module_param_cb(files24, &rs_fs24_ops, NULL, 0400);
+          static int rs_fs25(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 25); }
+          static const struct kernel_param_ops rs_fs25_ops = { .get = rs_fs25 };
+          module_param_cb(files25, &rs_fs25_ops, NULL, 0400);
+          static int rs_fs26(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 26); }
+          static const struct kernel_param_ops rs_fs26_ops = { .get = rs_fs26 };
+          module_param_cb(files26, &rs_fs26_ops, NULL, 0400);
+          static int rs_fs27(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 27); }
+          static const struct kernel_param_ops rs_fs27_ops = { .get = rs_fs27 };
+          module_param_cb(files27, &rs_fs27_ops, NULL, 0400);
+          static int rs_fs28(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 28); }
+          static const struct kernel_param_ops rs_fs28_ops = { .get = rs_fs28 };
+          module_param_cb(files28, &rs_fs28_ops, NULL, 0400);
+          static int rs_fs29(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 29); }
+          static const struct kernel_param_ops rs_fs29_ops = { .get = rs_fs29 };
+          module_param_cb(files29, &rs_fs29_ops, NULL, 0400);
+          static int rs_fs30(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 30); }
+          static const struct kernel_param_ops rs_fs30_ops = { .get = rs_fs30 };
+          module_param_cb(files30, &rs_fs30_ops, NULL, 0400);
+          static int rs_fs31(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 31); }
+          static const struct kernel_param_ops rs_fs31_ops = { .get = rs_fs31 };
+          module_param_cb(files31, &rs_fs31_ops, NULL, 0400);
+          #endif
           /* Process leaders only. PPID and UID describe the instant of observation. */
           struct rs_life {
               u64 seq;
@@ -842,7 +966,7 @@ jobs:
               u32 pid, ppid, uid;
               char op, comm[TASK_COMM_LEN];
           };
-          static struct rs_life rs_lives[256];
+          static struct rs_life rs_lives[RS_CAP];
           static DEFINE_SPINLOCK(rs_life_lock);
           static u64 rs_life_seq, rs_started, rs_exited;
           static struct tracepoint *rs_fork_tp, *rs_exit_tp;
@@ -933,6 +1057,8 @@ jobs:
           {
               int len = 0;
               unsigned int i;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_life_seq) <= page * 32)
+                  return 0;
               for (i = page * 32; i < (page+1) * 32; i++) {
                   struct rs_life e;
                   unsigned long flags;
@@ -959,6 +1085,34 @@ jobs:
           RS_LIFE(5);
           RS_LIFE(6);
           RS_LIFE(7);
+          #if RS_CAP >= 512
+          RS_LIFE(8);
+          RS_LIFE(9);
+          RS_LIFE(10);
+          RS_LIFE(11);
+          RS_LIFE(12);
+          RS_LIFE(13);
+          RS_LIFE(14);
+          RS_LIFE(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_LIFE(16);
+          RS_LIFE(17);
+          RS_LIFE(18);
+          RS_LIFE(19);
+          RS_LIFE(20);
+          RS_LIFE(21);
+          RS_LIFE(22);
+          RS_LIFE(23);
+          RS_LIFE(24);
+          RS_LIFE(25);
+          RS_LIFE(26);
+          RS_LIFE(27);
+          RS_LIFE(28);
+          RS_LIFE(29);
+          RS_LIFE(30);
+          RS_LIFE(31);
+          #endif
 
           /* Native AArch64 syscall entry only. No arguments or return values collected. */
           #define RS_SC_N 6
@@ -968,7 +1122,7 @@ jobs:
               u32 pid, tid, index;
               char comm[TASK_COMM_LEN];
           };
-          static struct rs_sc_event rs_sc_ring[256];
+          static struct rs_sc_event rs_sc_ring[RS_CAP];
           static DEFINE_SPINLOCK(rs_sc_lock);
           static u64 rs_sc_seq, rs_sc_counts[RS_SC_N];
           static int rs_sc_rc[RS_SC_N] = { [0 ... RS_SC_N-1] = -EOPNOTSUPP };
@@ -1066,6 +1220,8 @@ jobs:
           {
               unsigned int i;
               int len = 0;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_sc_seq) <= page * 32)
+                  return 0;
               for (i = page * 32; i < (page+1) * 32; i++) {
                   unsigned long flags;
                   struct rs_sc_event e;
@@ -1092,6 +1248,34 @@ jobs:
           RS_SC_PAGE(5);
           RS_SC_PAGE(6);
           RS_SC_PAGE(7);
+          #if RS_CAP >= 512
+          RS_SC_PAGE(8);
+          RS_SC_PAGE(9);
+          RS_SC_PAGE(10);
+          RS_SC_PAGE(11);
+          RS_SC_PAGE(12);
+          RS_SC_PAGE(13);
+          RS_SC_PAGE(14);
+          RS_SC_PAGE(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_SC_PAGE(16);
+          RS_SC_PAGE(17);
+          RS_SC_PAGE(18);
+          RS_SC_PAGE(19);
+          RS_SC_PAGE(20);
+          RS_SC_PAGE(21);
+          RS_SC_PAGE(22);
+          RS_SC_PAGE(23);
+          RS_SC_PAGE(24);
+          RS_SC_PAGE(25);
+          RS_SC_PAGE(26);
+          RS_SC_PAGE(27);
+          RS_SC_PAGE(28);
+          RS_SC_PAGE(29);
+          RS_SC_PAGE(30);
+          RS_SC_PAGE(31);
+          #endif
 
           /* RootShield memory telemetry, no kernel addresses or memory contents. */
           #include <linux/interrupt.h>
@@ -1102,7 +1286,7 @@ jobs:
               u32 pid, tid, kind;
               char comm[TASK_COMM_LEN];
           };
-          static struct rs_mem_item rs_mem_ring[256];
+          static struct rs_mem_item rs_mem_ring[RS_CAP];
           static DEFINE_SPINLOCK(rs_mem_lock);
           static u64 rs_mem_seq, rs_mem_totals[3];
           static int rs_mem_state[3] = { -ENOENT, -EOPNOTSUPP, -EOPNOTSUPP };
@@ -1213,6 +1397,8 @@ jobs:
           {
               unsigned int i;
               int len = 0;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_mem_seq) <= page * 32)
+                  return 0;
               for (i = page * 32; i < (page+1) * 32; i++) {
                   unsigned long flags;
                   struct rs_mem_item e;
@@ -1239,6 +1425,34 @@ jobs:
           RS_MEM_PAGE(5);
           RS_MEM_PAGE(6);
           RS_MEM_PAGE(7);
+          #if RS_CAP >= 512
+          RS_MEM_PAGE(8);
+          RS_MEM_PAGE(9);
+          RS_MEM_PAGE(10);
+          RS_MEM_PAGE(11);
+          RS_MEM_PAGE(12);
+          RS_MEM_PAGE(13);
+          RS_MEM_PAGE(14);
+          RS_MEM_PAGE(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_MEM_PAGE(16);
+          RS_MEM_PAGE(17);
+          RS_MEM_PAGE(18);
+          RS_MEM_PAGE(19);
+          RS_MEM_PAGE(20);
+          RS_MEM_PAGE(21);
+          RS_MEM_PAGE(22);
+          RS_MEM_PAGE(23);
+          RS_MEM_PAGE(24);
+          RS_MEM_PAGE(25);
+          RS_MEM_PAGE(26);
+          RS_MEM_PAGE(27);
+          RS_MEM_PAGE(28);
+          RS_MEM_PAGE(29);
+          RS_MEM_PAGE(30);
+          RS_MEM_PAGE(31);
+          #endif
 
           static int rs_policy_info(char *buf, const struct kernel_param *kp)
           {
@@ -1266,6 +1480,8 @@ jobs:
           {
               unsigned int i;
               int len = 0;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_alert_seq) <= page * 32)
+                  return 0;
               for (i = page * 32; i < (page+1) * 32; i++) {
                   unsigned long flags;
                   struct rs_notice18 a;
@@ -1292,6 +1508,77 @@ jobs:
           RS_ALERT_PAGE(5);
           RS_ALERT_PAGE(6);
           RS_ALERT_PAGE(7);
+          #if RS_CAP >= 512
+          RS_ALERT_PAGE(8);
+          RS_ALERT_PAGE(9);
+          RS_ALERT_PAGE(10);
+          RS_ALERT_PAGE(11);
+          RS_ALERT_PAGE(12);
+          RS_ALERT_PAGE(13);
+          RS_ALERT_PAGE(14);
+          RS_ALERT_PAGE(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_ALERT_PAGE(16);
+          RS_ALERT_PAGE(17);
+          RS_ALERT_PAGE(18);
+          RS_ALERT_PAGE(19);
+          RS_ALERT_PAGE(20);
+          RS_ALERT_PAGE(21);
+          RS_ALERT_PAGE(22);
+          RS_ALERT_PAGE(23);
+          RS_ALERT_PAGE(24);
+          RS_ALERT_PAGE(25);
+          RS_ALERT_PAGE(26);
+          RS_ALERT_PAGE(27);
+          RS_ALERT_PAGE(28);
+          RS_ALERT_PAGE(29);
+          RS_ALERT_PAGE(30);
+          RS_ALERT_PAGE(31);
+          #endif
+
+          /* Only registration results and aggregate counters, no process information. */
+          #include <generated/utsrelease.h>
+          static u64 rs_boot20;
+          static bool rs_ready20;
+          static int rs_health20(char *buf, const struct kernel_param *kp)
+          {
+              const int states[] = {
+                  0, 0, registered_hooks == ARRAY_SIZE(monitor) ? 0 : -ENODEV,
+                  rs_fork_rc, rs_exit_rc, rs_open_rc, rs_write_rc, rs_del_rc,
+                  rs_move_rc, rs_attr_rc, rs_sc_rc[0], rs_sc_rc[1], rs_sc_rc[2],
+                  rs_sc_rc[3], rs_sc_rc[4], rs_sc_rc[5], rs_mem_state[0],
+                  rs_mem_state[1], rs_mem_state[2]
+              };
+              const u64 sequences[] = {
+                  READ_ONCE(rs_seq), READ_ONCE(rs_file_seq), READ_ONCE(rs_life_seq),
+                  READ_ONCE(rs_sc_seq), READ_ONCE(rs_mem_seq), READ_ONCE(rs_alert_seq),
+                  READ_ONCE(rs_seq19)
+              };
+              const size_t allocated = sizeof(rs_ring) + sizeof(rs_files) + sizeof(rs_lives)
+                  + sizeof(rs_sc_ring) + sizeof(rs_mem_ring) + sizeof(rs_notices)
+                  + sizeof(rs_changes19) + sizeof(rs_windows) + sizeof(usage_table);
+              unsigned int i, uid_count = 0;
+              int len;
+              if (!READ_ONCE(rs_ready20))
+                  return -EAGAIN;
+              for (i = 0; i < RS_UNKNOWN; i++)
+                  if (READ_ONCE(usage_table[i].used))
+                      uid_count++;
+              len = scnprintf(buf, PAGE_SIZE, "RS20 %s %u %zu %llu %u %llu %llu\n",
+                              UTS_RELEASE, RS_CAP, allocated,
+                              (unsigned long long)(ktime_get_seconds() - rs_boot20), uid_count,
+                              (unsigned long long)READ_ONCE(rs_untracked),
+                              (unsigned long long)atomic64_read(&rs_path_errors));
+              for (i = 0; i < ARRAY_SIZE(states); i++)
+                  len += scnprintf(buf + len, PAGE_SIZE - len, "S %u %d\n", i, states[i]);
+              for (i = 0; i < ARRAY_SIZE(sequences); i++)
+                  len += scnprintf(buf + len, PAGE_SIZE - len, "B %u %llu\n", i,
+                                   (unsigned long long)sequences[i]);
+              return len;
+          }
+          static const struct kernel_param_ops rs_health_ops = { .get = rs_health20 };
+          module_param_cb(health, &rs_health_ops, NULL, 0400);
 
           static int __init observer_start(void)
           {
@@ -1319,7 +1606,9 @@ jobs:
               rs_life_start();
               rs_sc_start();
               rs_mem_start();
-              pr_info("RootShield: passive ARM64 observer active (1.9, UID accounting)\n");
+              rs_boot20 = ktime_get_seconds();
+              WRITE_ONCE(rs_ready20, true);
+              pr_info("RootShield: passive ARM64 observer active (2.0, UID accounting)\n");
               return 0;
           remove_hooks:
               rs_remove_hooks();
@@ -1332,6 +1621,7 @@ jobs:
 
           static void __exit observer_stop(void)
           {
+              WRITE_ONCE(rs_ready20, false);
               rs_mem_stop();
               rs_sc_stop();
               rs_life_stop();
@@ -1345,7 +1635,7 @@ jobs:
           module_exit(observer_stop);
           MODULE_LICENSE("GPL");
           MODULE_DESCRIPTION("RootShield ARM64 monitor-only test adapter for Android 12 GKI 5.10.209");
-          MODULE_VERSION("1.9");
+          MODULE_VERSION("2.0");
           CEND
           tar -czf "$result/module-source.tar.gz" Kbuild observer.c indicators.h src/core/statistics.c src/include
           make -C "$KERNEL_ROOT/common" O="$out" M="$PWD" ARCH=arm64 \
@@ -1357,7 +1647,7 @@ jobs:
           grep -Eq 'Machine:.*AArch64' "$result/elf.txt"
           readelf -p .modinfo rootshield.ko > "$result/modinfo.txt"
           grep -F "vermagic=$release " "$result/modinfo.txt"
-          grep -F 'version=1.9' "$result/modinfo.txt"
+          grep -F 'version=2.0' "$result/modinfo.txt"
           readelf -Ws rootshield.ko > "$result/symbols.txt"
           if grep -Eq 'UND[[:space:]]+(send_sig|kill_pid|group_send_sig_info|force_sig|do_exit|send_sig_info)$' "$result/symbols.txt"; then
             echo "::error::Unexpected signal or process termination dependency"
