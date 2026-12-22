@@ -7,8 +7,12 @@ permissions:
 on:
   workflow_call:
     inputs:
+      export_kbuild_269:
+        type: boolean
+        required: false
+        default: false
       enable_btf:
-        description: "Enable BTF (Android 12, GKI 5.10.209 only)"
+        description: "Enable BTF (Android 12, GKI 5.10.209 or 5.10.269)"
         type: boolean
         required: false
         default: true
@@ -416,13 +420,18 @@ jobs:
           fi
           echo "NAME_SUBLEVEL=$NAME_SUBLEVEL" >> $GITHUB_ENV
 
-      - name: Prepare Android 12 GKI 5.10.209 build tools
-        if: env.CONFIG == 'android12-5.10-209'
+      - name: Prepare Android 12 GKI 5.10.209 / 5.10.269 build tools
+        if: (env.CONFIG == 'android12-5.10-209' || env.CONFIG == 'android12-5.10-269')
         shell: bash
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
           set -euo pipefail
-          sudo apt-get install -y libelf-dev elfutils zlib1g-dev dwarves
+          if [[ "$CONFIG" == android12-5.10-269 ]]; then
+            grep -Eq '^SUBLEVEL[[:space:]]*=[[:space:]]*269[[:space:]]*$' common/Makefile || { echo "::error::Expected kernel sublevel 269"; exit 1; }
+            test -x build/build.sh || { echo "::error::Missing executable build/build.sh in $PWD"; exit 1; }
+            echo "Kernel source: $(git -C common rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          sudo apt-get install -y libelf-dev elfutils zlib1g-dev dwarves binutils zstd
           mkdir -p "$RUNNER_TEMP/elfinc" "$RUNNER_TEMP/elflib"
           ln -sf /usr/include/{libelf,gelf,nlist}.h "$RUNNER_TEMP/elfinc/"
           ln -sf /usr/lib/x86_64-linux-gnu/{libelf,libz}.so "$RUNNER_TEMP/elflib/"
@@ -479,7 +488,7 @@ jobs:
             echo "Applying glibc 2.38 compatibility fix..."
             sed -i '/\$(Q)\$(MAKE) -C \$(SUBCMD_SRC) OUTPUT=\$(abspath \$(dir \$@))\/ \$(abspath \$@)/s//$(Q)$(MAKE) -C $(SUBCMD_SRC) EXTRA_CFLAGS="$(CFLAGS)" OUTPUT=$(abspath $(dir $@))\/ $(abspath $@)/' tools/bpf/resolve_btfids/Makefile 2>/dev/null || true
 
-            if [[ "$CONFIG" != "android12-5.10-209" ]] && [[ "${{ inputs.kernel_version }}" == "5.10" || "${{ inputs.kernel_version }}" == "5.15" ]]; then
+            if [[ "$CONFIG" != "android12-5.10-209" && "$CONFIG" != "android12-5.10-269" ]] && [[ "${{ inputs.kernel_version }}" == "5.10" || "${{ inputs.kernel_version }}" == "5.15" ]]; then
               sed -i '/char \*buf = NULL;/a int i;' tools/lib/subcmd/parse-options.c 2>/dev/null || true
               sed -i 's/for (int i = 0; subcommands\[i\]; i++) {/for (i = 0; subcommands[i]; i++) {/' tools/lib/subcmd/parse-options.c 2>/dev/null || true
               sed -i '/if (subcommands) {/a int i;' tools/lib/subcmd/parse-options.c 2>/dev/null || true
@@ -1797,8 +1806,8 @@ jobs:
           CONFIG_KSU_SUSFS_SUS_MAP=y
           EOF
 
-      - name: Configure BTF for Android 12 GKI 5.10.209
-        if: env.CONFIG == 'android12-5.10-209'
+      - name: Configure BTF for Android 12 GKI 5.10.209 / 5.10.269
+        if: (env.CONFIG == 'android12-5.10-209' || env.CONFIG == 'android12-5.10-269')
         shell: bash
         env:
           ENABLE_BTF: ${{ inputs.enable_btf }}
@@ -1806,6 +1815,9 @@ jobs:
           set -euo pipefail
           sed -i -E '/^(# )?CONFIG_DEBUG_INFO_BTF(_MODULES)?(=| )/d' "$DEFCONFIG"
           if [[ "$ENABLE_BTF" == true ]]; then
+            if [[ "$CONFIG" == android12-5.10-269 ]]; then
+              sed -i -E '/^(# )?CONFIG_DEBUG_INFO_(SPLIT|REDUCED|NONE)(=| )/d' "$DEFCONFIG"
+            fi
             for symbol in BPF BPF_SYSCALL DEBUG_INFO; do
               sed -i -E "/^(# )?CONFIG_${symbol}(=| )/d" "$DEFCONFIG"
               echo "CONFIG_${symbol}=y" >> "$DEFCONFIG"
@@ -1959,7 +1971,7 @@ jobs:
 
               if [ -f "build/build.sh" ]; then
                 make_args=(CC="/usr/bin/ccache clang")
-                if [[ "$CONFIG" == "android12-5.10-209" ]]; then
+                if [[ "$CONFIG" == "android12-5.10-209" || "$CONFIG" == "android12-5.10-269" ]]; then
                   export HERMETIC_TOOLCHAIN=0
                   export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
                   if [[ "${{ inputs.enable_btf }}" == true ]]; then
@@ -2004,7 +2016,7 @@ jobs:
             exit "$BUILD_STATUS"
 
       - name: Verify the final BTF setting
-        if: success() && env.CONFIG == 'android12-5.10-209'
+        if: success() && (env.CONFIG == 'android12-5.10-209' || env.CONFIG == 'android12-5.10-269')
         shell: bash
         env:
           EXPECTED_BTF: ${{ inputs.enable_btf }}
@@ -2021,6 +2033,22 @@ jobs:
           if [[ "$actual" != "$EXPECTED_BTF" ]]; then
             echo "::error::The final kernel configuration differs from the requested BTF setting"
             exit 1
+          fi
+          if [[ "$CONFIG" == android12-5.10-269 ]]; then
+            outdir=$(dirname "$config")
+            rel=$(cat "$outdir/include/config/kernel.release")
+            echo "Kernel release: $rel" | tee -a "$GITHUB_STEP_SUMMARY"
+            [[ "$rel" =~ ^5\.10\.269([-+.]|$) ]] || { echo "::error::Unexpected release $rel"; exit 1; }
+            if [[ "$actual" == true ]]; then
+              readelf -SW "$outdir/vmlinux" > "$RUNNER_TEMP/sections-269.txt"
+              awk '/[[:space:]]\.BTF[[:space:]]+PROGBITS/ {for(i=1;i<=NF;i++) if($i==".BTF" && $(i+4) ~ /[1-9a-fA-F]/) ok=1} END{exit !ok}' "$RUNNER_TEMP/sections-269.txt" || {
+                echo "::error::Missing or empty .BTF section in vmlinux"; exit 1;
+              }
+              echo "Verified nonempty .BTF section in vmlinux" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            if [[ "$rel" != 5.10.269-android12-8 && "$rel" != 5.10.269-android12-8-* ]]; then
+              echo "::warning::Release does not match the reference phone's android12-8 KMI label. Do not flash without checking compatibility."
+            fi
           fi
 
       - name: Collect failed build logs
@@ -2093,7 +2121,7 @@ jobs:
           cp -a "$ANYKERNEL3/." "$GITHUB_WORKSPACE/AnyKernel3-package/"
 
       - name: Build boot images (Android 12)
-        if: inputs.android_version == 'android12'
+        if: inputs.android_version == 'android12' && (env.CONFIG != 'android12-5.10-269' || steps.options.outputs.upload == 'All')
         working-directory: bootimgs
         run: |
           GKI_URL=https://dl.google.com/android/gki/gki-certified-boot-android12-5.10-${{ inputs.os_patch_level }}_${{ inputs.revision }}.zip
@@ -2103,6 +2131,9 @@ jobs:
           if [ "$status" = "200" ]; then
             curl -Lo gki-kernel.zip "$GKI_URL"
           else
+            if [[ "$CONFIG" == android12-5.10-269 ]]; then
+              echo "::error::No matching certified GKI boot archive at $GKI_URL"; exit 1
+            fi
             curl -Lo gki-kernel.zip "$FALLBACK_URL"
           fi
 
@@ -2185,6 +2216,69 @@ jobs:
             *AnyKernel3.zip
             *.img
           compression-level: 9
+
+      - name: Save prepared GKI files for later module-only builds
+        if: inputs.export_kbuild_269
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_ROOT"
+          out=out/android12-5.10/common
+          # Only ship the compiler that matches the kernel configuration.
+          clang=""
+          for candidate in prebuilts{,-master}/clang/host/linux-x86/clang-r*; do
+            [[ -x "$candidate/bin/clang" ]] || continue
+            cc=$("$candidate/bin/clang" --version | sed -n '1p')
+            if [[ -n "$cc" ]] && grep -Fq "CONFIG_CC_VERSION_TEXT=\"$cc\"" "$out/.config"; then
+              clang=$candidate
+              break
+            fi
+          done
+          [[ -n "$clang" ]] || { echo "::error::No matching Clang in prebuilts for CONFIG_CC_VERSION_TEXT"; grep CC_VERSION_TEXT "$out/.config"; exit 1; }
+          test "$CONFIG" = android12-5.10-269
+          grep -qx CONFIG_MODVERSIONS=y "$out/.config"
+          grep -Eq '^5\.10\.269([-+.]|$)' "$out/include/config/kernel.release"
+          for item in .config Module.symvers include/config/auto.conf include/generated/utsrelease.h scripts/mod/modpost scripts/module.lds; do
+            test -s "$out/$item" || { echo "::error::Missing $out/$item"; exit 1; }
+          done
+          test -x "$clang/bin/clang"
+          sdk="$RUNNER_TEMP/rs-sdk"
+          mkdir -p "$sdk"
+          echo "$clang" > "$sdk/compiler.txt"
+          git -C common rev-parse HEAD > "$sdk/source.txt"
+          sha256sum out/android12-5.10/dist/Image | cut -d' ' -f1 > "$sdk/Image.sha256"
+          cat "$out/include/config/kernel.release" > "$sdk/release.txt"
+          # Preserve generated host tools, target headers, symbol CRCs and the exact compiler.
+          # Keep Git metadata, signing keys, kernel images and built modules out of this archive.
+          files=(common/Makefile common/Kbuild common/Kconfig common/include common/arch/arm64
+            common/scripts common/tools/include "$out/.config" "$out/Module.symvers"
+            "$out/include" "$out/arch/arm64/include" "$out/scripts" "$clang")
+          for p in common/arch/arm common/tools/arch/arm64/include common/tools/build common/tools/scripts \
+            common/localversion* common/Makefile.* "$out"/localversion* "$out"/vmlinux.symvers \
+            "$out"/tools/objtool "$out"/tools/bpf; do
+            if [[ -e "$p" ]]; then files+=("$p"); fi
+          done
+          if [[ -L "$clang" ]]; then files+=("$(realpath --relative-to="$PWD" "$clang")"); fi
+          tar --exclude-vcs --exclude='*.pem' --exclude='*.key' --exclude='*.ko' \
+            -I 'zstd -T2 -3' -cf "$sdk/kbuild.tar.zst" "${files[@]}"
+          (cd "$sdk" && sha256sum kbuild.tar.zst Image.sha256 release.txt compiler.txt source.txt > SHA256SUMS)
+          {
+            echo "### RootShield module build environment"
+            echo "Run ID: $GITHUB_RUN_ID"
+            echo "Kernel: $(cat "$sdk/release.txt")"
+            echo "Image SHA256: $(cat "$sdk/Image.sha256")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish prepared GKI files
+        if: inputs.export_kbuild_269
+        uses: actions/upload-artifact@v6
+        with:
+          name: RootShield-Kbuild-android12-5.10.269
+          path: ${{ runner.temp }}/rs-sdk/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+          overwrite: true
 
       - name: Upload patch rejects
         if: always() && env.REJ_COUNT > 0

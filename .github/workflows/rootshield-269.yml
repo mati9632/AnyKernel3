@@ -1,0 +1,59 @@
+name: RootShield - Android 12 GKI 5.10.269 + BTF + module 2.0
+on:
+  workflow_dispatch:
+    inputs:
+      log_depth:
+        description: "RootShield event ring size (module notifications retain 64)"
+        required: true
+        type: choice
+        default: '256'
+        options: ['64', '128', '256', '512', '1024']
+      enable_btf:
+        description: "Enable kernel BTF"
+        type: boolean
+        default: true
+      build_channel:
+        description: "FinaSU manager and kernel channel"
+        type: choice
+        options: [Release, HEAD]
+        default: Release
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  manager:
+    uses: ./.github/workflows/get-manager.yml
+    with:
+      kernelsu_variant: FinaSU
+      build_channel: ${{ inputs.build_channel }}
+      artifact_upload_mode: AnyKernel3.zip only
+  kernel:
+    needs: manager
+    uses: ./.github/workflows/build.yml
+    with:
+      enable_btf: ${{ inputs.enable_btf }}
+      export_kbuild_269: true
+      android_version: android12
+      kernel_version: "5.10"
+      sub_level: "269"
+      os_patch_level: "2026-10"
+      revision: r1
+      ksu_variant: FinaSU
+      build_channel: ${{ inputs.build_channel }}
+      ksu_commit: ${{ needs.manager.outputs.ksuCommit }}
+      ksu_cert_size: ${{ needs.manager.outputs.managerCertSize }}
+      ksu_cert_hash: ${{ needs.manager.outputs.managerCertHash }}
+      enable_susfs: true
+      ksu_mode: Enabled
+      use_zram: false
+      use_bbg: false
+      use_net_enhance: false
+      use_kpm: false
+      artifact_upload_mode: AnyKernel3.zip only
+  module:
+    needs: kernel
+    uses: ./.github/workflows/rootshield-module-269.yml
+    with:
+      log_depth: ${{ inputs.log_depth }}

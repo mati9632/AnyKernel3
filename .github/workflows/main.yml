@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       enable_btf:
-        description: "Enable BTF (Android 12, GKI 5.10.209 only)"
+        description: "Enable BTF (Android 12, GKI 5.10.209 or 5.10.269)"
         type: boolean
         required: false
         default: true
