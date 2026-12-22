@@ -27,8 +27,8 @@ jobs:
         shell: bash
     env:
       LOG_DEPTH: ${{ inputs.log_depth }}
-      REPORT: ${{ runner.temp }}/report
-      RESULT: ${{ runner.temp }}/result
+      REPORT: ${{ github.workspace }}/report
+      RESULT: ${{ github.workspace }}/result
       PLATFORM: ${{ github.workspace }}/platform
       TARGET: ${{ inputs.target }}
       RS: ${{ inputs.rootshield }}
@@ -189,7 +189,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ingres-6.12.81-${{ steps.vendor.outcome == 'success' && 'waipio' || 'common-only' }}-NOT-FLASHABLE
-          path: ${{ runner.temp }}/result
+          path: ${{ env.RESULT }}
           if-no-files-found: error
           retention-days: 7
           overwrite: true
@@ -1807,6 +1807,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Ingres-612-diagnostics
-          path: ${{ runner.temp }}/report/
+          path: ${{ env.REPORT }}
           retention-days: 7
           overwrite: true
