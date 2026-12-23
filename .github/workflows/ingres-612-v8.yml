@@ -1,0 +1,112 @@
+name: Ingres v8 - early modules LAB
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download verified kernel set from run 6
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51253847824
+          name: ingres-6.12.81-waipio-NOT-FLASHABLE
+          path: core
+      - name: Download partition reports from run 6
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51253847824
+          name: Ingres-612-integration-NOT-FLASHABLE
+          path: review
+      - name: Download report
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51325202306
+          name: Ingres-v7-report
+          path: report
+      - name: Download erofs
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51325202306
+          name: Ingres-v7-EROFS-UNSIGNED-NOT-FLASHABLE
+          path: erofs
+      - name: Verify and stage early modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "e15d3c97b9aa85343a9b20ade9deab12bec6df1cccd4d0c14f1b3c0ef4096919  erofs/vendor_dlkm-UNSIGNED-TEST.img" | sha256sum -c -
+          cat > early.py <<'PY8'
+          from pathlib import Path as P
+          import csv,hashlib,shutil,sys,tarfile
+          core,review,report=map(P,sys.argv[1:4])
+          out=P('result');out.mkdir(exist_ok=True)
+          def check(test,msg):
+              if not test:raise SystemExit(msg)
+          def sha(f):return hashlib.sha256(f.read_bytes()).hexdigest()
+          def save(f,lines):f.write_text(''.join(i+'\n' for i in lines))
+          for f,h in [(core/'SHA256SUMS','a80d94b26a6f3d8dad294fa6de2c22f2c15aefb126528671d680dbdf59e9f4b4'),(review/'SHA256SUMS','8939387e988571e069ac09df8020833fcb9b37ed0ba0ecf045394debb0b6130d'),(report/'payload.sha256','752b7463ebcddbbad91e12efdea627dbe807781a264a634936a061f1ca57182d'),(report/'vendor_dlkm-proposed.load','ed9aa67611a2c494d9d5469801797cecb1f924884420fd8cafc85efd39f62f86')]:
+              check(sha(f)==h,'Unexpected input '+str(f))
+          for directory in [core,review]:
+              for l in (directory/'SHA256SUMS').read_text().splitlines():
+                  h,path=l.split('  ',1)
+                  check(sha(directory/path)==h,path)
+          def norm(s):return s.replace('-','_')
+          def key(f):return norm(f.removesuffix('.ko'))
+          rows={r['file']:r for r in csv.DictReader(open(review/'modules.tsv'),delimiter='\t')}
+          names={norm(r['module']):f for f,r in rows.items()}
+          files={key(f):f for f in rows}
+          payload={l.split()[1]:l.split()[0] for l in (report/'payload.sha256').read_text().splitlines()}
+          for f,h in payload.items():check(sha(core/'waipio'/f)==h,f)
+          deps={}
+          for l in (review/'modules.dep').read_text().splitlines():
+              a,b=l.split(':',1)
+              deps[P(a).name]=[P(x).name for x in b.split()]
+          order=[];seen=set()
+          def add(f):
+              if f in order:return
+              check(f not in seen and f in payload and f in deps,'Missing or circular '+f)
+              seen.add(f)
+              for x in rows[f]['depends'].split(','):
+                  if x:add(names[norm(x)])
+              for dep in deps[f]:add(dep)
+              order.append(f)
+          orig=[P(x).name for x in (review/'vendor_boot.modules.load').read_text().splitlines()]
+          for x in orig:add(x)
+          check(order.index('tmecom-intf.ko')<order.index('qcom_ice.ko')<order.index('ufs-qcom.ko'),'Early dependency order')
+          late=(report/'vendor_dlkm-proposed.load').read_text().splitlines()
+          save(out/'late-proposal.load',[f for f in late if f not in order])
+          save(out/'early-added.txt',sorted(set(order)-set(orig)))
+          save(out/'early.load',order)
+          p=P('stage/lib/modules');p.mkdir(parents=True)
+          for f in order:shutil.copyfile(core/'waipio'/f,p/f)
+          save(p/'modules.load',order)
+          save(p/'modules.dep',['/lib/modules/'+f+':'+''.join(' /lib/modules/'+g for g in deps[f]) for f in order])
+          save(out/'early.sha256',[payload[f]+'  lib/modules/'+f for f in order])
+          with tarfile.open(out/'early-modules-LAB.tar.gz','w:gz') as tar:tar.add(p,arcname='lib/modules')
+          with tarfile.open(out/'early-modules-LAB.tar.gz') as tar:
+              for f in order:check(hashlib.sha256(tar.extractfile('lib/modules/'+f).read()).hexdigest()==payload[f],f)
+          print('Early modules',len(order),'BTF',sum(int(rows[f]['BTF']) for f in order),'new',set(order)-set(orig))
+          if len(sys.argv)>4:
+              old=list(dict.fromkeys(P(sys.argv[4]).read_text().splitlines()))
+              comparison=['stock\t6.12\tstatus']
+              for f in old:
+                  match=files.get(key(f),names.get(key(f),''))
+                  comparison.append(f+'\t'+match+'\t'+('early' if match in order else 'other' if match else 'unknown'))
+              save(out/'stock-comparison.tsv',comparison)
+          PY8
+          python3 early.py core review report | tee "$GITHUB_STEP_SUMMARY"
+          (cd stage && sha256sum -c ../result/early.sha256 --quiet)
+      - name: Upload module study
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v8-early-NOT-FLASHABLE
+          path: result/
+          if-no-files-found: error
+          retention-days: 7
