@@ -1865,6 +1865,122 @@ jobs:
           path: ${{ runner.temp }}/module/
           if-no-files-found: error
           overwrite: true
+      - name: Review Ingres images, module dependencies and DTBO
+        id: review
+        if: always() && !cancelled() && steps.vendor.outcome == 'success'
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          python3 - <<'PYREVIEW'
+          from pathlib import Path
+          import os, re, struct, subprocess, shutil, hashlib, csv
+          src = Path(os.environ["RUNNER_TEMP"])/"waipio"
+          out = src.parent/"ingres-review"
+          out.mkdir(exist_ok=True)
+          release = (Path(os.environ["RESULT"])/"release.txt").read_text().strip()
+          def check(ok, msg):
+              if not ok:
+                  raise SystemExit(msg)
+          def read(name):
+              return (src/name).read_text().splitlines()
+          def table(name, rows):
+              with (out/name).open("w", newline="") as f:
+                  csv.writer(f, delimiter="\t").writerows(rows)
+          def norm(s):
+              return s.replace("-","_")
+          files = sorted(src.glob("*.ko"))
+          check(files, "No modules")
+          mods = {}
+          rows = [["file","module","BTF","depends","vermagic"]]
+          for f in files:
+              info = subprocess.check_output(["readelf","-SW","-p",".modinfo",str(f)],text=True,errors="replace")
+              check(f.read_bytes()[:6] == b"\x7fELF\x02\x01" and f.read_bytes()[18:20] == b"\xb7\0", f"Not ARM64: {f}")
+              fields = dict(re.findall(r"^\s*\[\s*[0-9a-fA-F]+\]\s+(name|depends|vermagic)=(.*)$",info,re.M))
+              check(fields["vermagic"].split()[0] == release, f"Bad vermagic: {f}")
+              name = norm(fields["name"])
+              check(name not in mods, f"Duplicate module: {name}")
+              mods[name] = f.name
+              rows.append([f.name,name,int(bool(re.search(r"\s\.BTF\s+PROGBITS",info))),fields.get("depends",""),fields["vermagic"]])
+          table("modules.tsv",rows)
+          missing = [(r[0],d) for r in rows[1:] for d in r[3].split(",") if d and norm(d) not in mods]
+          table("unresolved.tsv",[["module","dependency"]]+missing)
+          names = {f.name for f in files}
+          indexed = {Path(x.split(":")[0]).name for x in read("modules.dep") if x.strip()}
+          (out/"outside-modules.dep.txt").write_text("".join(n+"\n" for n in sorted(names-indexed)))
+          dt = (src/"dtbo.img").read_bytes()
+          magic,total,hs,es,count,offset,page,version = struct.unpack_from(">8I",dt)
+          check(magic==0xd7b7ab1e and hs>=32 and es>=32 and hs<=offset and offset+count*es<=total<=len(dt),"Invalid DTBO table")
+          overlay = (src/"ingres-sm8450-full-overlay.dtbo").read_bytes()
+          check(overlay.startswith(b"\xd0\x0d\xfe\xed") and b"qcom,waipio\0" in overlay and b"Ingres based on Qualcomm Technologies, Inc SM8450\0" in overlay,"Unexpected Ingres overlay")
+          entries = [struct.unpack_from(">II",dt,offset+i*es) for i in range(count)]
+          check(all(pos+size<=total for size,pos in entries) and any(dt[pos:pos+size]==overlay for size,pos in entries),"Overlay not in dtbo.img")
+          summary = [f"### Ingres • {release}", "Experimental files only. ROM compatibility and boot NOT tested. Do not flash.",
+                     f"ARM64 modules: {len(files)} | BTF: {sum(r[2] for r in rows[1:])} | unresolved depends: {len(missing)}",
+                     f"Outside generic modules.dep: {len(names-indexed)} | DTBO entries: {count} | Ingres overlay matched"]
+          issues = []
+          lists = [["list","entry","file"]]
+          for key in ["modules.load","vendor_boot.modules.load","vendor_dlkm.modules.load","system_dlkm.modules.load"]:
+              if not (src/key).exists():
+                  issues.append("Absent: "+key)
+                  continue
+              used = set()
+              for line in read(key):
+                  item = line.split("#")[0].strip()
+                  if not item:
+                      continue
+                  base = re.sub(r"\.(xz|gz|zst)$","",Path(item).name)
+                  found = base if base in names else mods.get(norm(base.removesuffix(".ko")))
+                  lists.append([key,item,found or "UNKNOWN"])
+                  if found:
+                      used.add(found)
+                  else:
+                      issues.append(key+" unmatched: "+item)
+              summary.append(f"- {key}: {len(used)} matched")
+          table("load-lists.tsv",lists)
+          images = [["image","bytes","header","version","page_size"]]
+          for key in ["boot.img","vendor_boot.img","dtb.img","dtbo.img","vendor_dlkm.img","system_dlkm.erofs.img","system_dlkm.ext4.img"]:
+              f = src/key
+              if not f.is_file() or not f.stat().st_size:
+                  issues.append("Absent or empty: "+key)
+                  continue
+              with f.open("rb") as h:
+                  start = h.read(4096)
+              ver = page = "-"
+              if key in ("boot.img","vendor_boot.img"):
+                  vendor = key=="vendor_boot.img"
+                  check(start.startswith(b"VNDRBOOT" if vendor else b"ANDROID!") and len(start)>=48,"Invalid header: "+key)
+                  ver = struct.unpack_from("<I",start,8 if vendor else 40)[0]
+                  page = struct.unpack_from("<I",start,12 if vendor else 36)[0] if vendor or ver<3 else 4096
+              images.append([key,f.stat().st_size,start[:8].hex(),ver,page])
+              shutil.copyfile(f,out/key)
+          table("images.tsv",images)
+          for key in ["modules.dep","modules.load","vendor_boot.modules.load","vendor_dlkm.modules.load","system_dlkm.modules.load","vendor_dlkm.modules.blocklist","system_dlkm.modules.blocklist","vendor_dlkm.modules.unprotectedlist","vendor-bootconfig.img"]:
+              if (src/key).is_file():
+                  shutil.copyfile(src/key,out/key)
+          summary.append(f"Images collected: {len(images)-1}. Review items: {len(issues)}. See images.tsv and warnings.txt.")
+          (out/"warnings.txt").write_text("\n".join(issues)+"\n")
+          (out/"README.md").write_text("\n\n".join(summary)+"\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              print("\n\n".join(summary),file=f)
+          with (out/"SHA256SUMS").open("w") as sums:
+              for f in sorted(out.iterdir()):
+                  if f.name != "SHA256SUMS":
+                      with f.open("rb") as stream:
+                          print(hashlib.file_digest(stream,"sha256").hexdigest(),"",f.name,file=sums)
+          if issues or missing:
+              print("::warning::Review missing inputs or module references before ROM integration.")
+          PYREVIEW
+          cd "$RUNNER_TEMP/ingres-review"
+          sha256sum -c SHA256SUMS --quiet
+      - name: Publish Ingres integration review
+        if: always() && !cancelled() && steps.review.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-612-integration-NOT-FLASHABLE
+          path: ${{ runner.temp }}/ingres-review/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
       - name: Save runner diagnostics
         if: always()
         run: |
