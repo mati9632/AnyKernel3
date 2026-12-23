@@ -1,0 +1,287 @@
+name: Ingres v10 - early boot and DT overlay LAB
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download verified kernel set from run 6
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51253847824
+          name: ingres-6.12.81-waipio-NOT-FLASHABLE
+          path: core
+      - name: Download partition reports from run 6
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51253847824
+          name: Ingres-612-integration-NOT-FLASHABLE
+          path: review
+      - name: Download eight
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51415321271
+          name: Ingres-v8-early-NOT-FLASHABLE
+          path: eight
+      - name: Download nine
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51425679119
+          name: Ingres-v9-EROFS-NOT-FLASHABLE
+          path: nine
+      - name: Prepare public test ramdisk
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > build10.py <<'PY10'
+          """Offline v10 lab. No device I/O, no automatic installation. Python 3.11+, Linux liblz4."""
+          from pathlib import Path as P
+          import struct,ctypes,hashlib,tarfile,csv,sys,re
+          def check(ok,why):
+              if not ok: raise ValueError(why)
+          def sha(data):return hashlib.sha256(data).hexdigest()
+          def get(b,i):return struct.unpack_from('<I',b,i)[0]
+          def align(n):return (n+4095)&~4095
+          def pad(b):return b+bytes(align(len(b))-len(b))
+          def put(b,i,n):struct.pack_into('<I',b,i,n)
+          def save(name,data):
+              p=out/name
+              p.write_bytes(data)
+              check(p.read_bytes()==data,name)
+              return p.read_bytes()
+          lz=ctypes.CDLL('liblz4.so.1')
+          magic=b'\x02\x21L\x18'
+          def compress(data):
+              b=bytearray(magic)
+              for i in range(0,len(data),8<<20):
+                  x=bytes(data[i:i+(8<<20)])
+                  buf=ctypes.create_string_buffer(lz.LZ4_compressBound(len(x)))
+                  n=lz.LZ4_compress_default(x,buf,len(x),len(buf))
+                  check(n>0,'LZ4')
+                  b+=struct.pack('<I',n)+buf.raw[:n]
+              return bytes(b)
+          def unpack(b):
+              check(b.startswith(magic),'LZ4 magic')
+              i=4;data=bytearray();buf=ctypes.create_string_buffer(8<<20)
+              while i<len(b):
+                  n=get(b,i);i+=4
+                  check(0<n<=len(b)-i and len(data)<(160<<20),'LZ4 extent')
+                  r=lz.LZ4_decompress_safe(b[i:i+n],buf,n,len(buf))
+                  check(r>0,'LZ4 data')
+                  data.extend(buf.raw[:r]);i+=n
+              files={};i=0
+              while True:
+                  check(data[i:i+6]==b'070701','cpio header')
+                  s=int(data[i+54:i+62],16);k=int(data[i+94:i+102],16)
+                  name=data[i+110:i+109+k].decode()
+                  i=(i+110+k+3)&~3
+                  if name=='TRAILER!!!':return files
+                  check(name not in files and i+s<=len(data),'cpio extent')
+                  files[name]=bytes(data[i:i+s]);i=(i+s+3)&~3
+          def archive(files):
+              b=bytearray()
+              for ino,(name,data) in enumerate(list(files.items())+[('TRAILER!!!',b'')],1):
+                  directory=data is None
+                  mode=0o40755 if directory else 0o100644
+                  if name=='TRAILER!!!':mode=0
+                  data=data or b''
+                  fields=[ino,mode,0,0,2 if directory else 1,0,len(data),0,0,0,0,len(name)+1,0]
+                  b+=b'070701'+''.join('%08x'%v for v in fields).encode()+name.encode()+b'\0'
+                  b+=bytes(-len(b)%4);b+=data;b+=bytes(-len(b)%4)
+              b+=bytes(-len(b)%512)
+              data=compress(b)
+              check(unpack(data)=={k:(v or b'') for k,v in files.items()},'cpio round trip')
+              return data
+          def parse_vendor(v):
+              check(v[:8]==b'VNDRBOOT' and get(v,8)==4 and get(v,12)==4096 and get(v,2096)==2128,'vendor header')
+              check((get(v,2112),get(v,2116),get(v,2120))==(108,1,108),'fragment count')
+              parts=[];p=4096
+              for off in (24,2100,2112,2124):
+                  n=get(v,off);check(n and p+n<=len(v),'vendor extent')
+                  parts.append(v[p:p+n]);p+=align(n)
+              check(get(parts[2],0)==len(parts[0]) and get(parts[2],4)==0,'fragment size')
+              return parts
+          def parse_boot(b):
+              check(b[:8]==b'ANDROID!' and get(b,40)==4 and get(b,20)==1584,'boot header')
+              off=4096+align(get(b,8));n=get(b,12)
+              check(n>0 and off+n<=len(b),'boot extent')
+              return b[4096:4096+get(b,8)],b[off:off+n]
+          out=P('lab10');out.mkdir(exist_ok=False)
+          local='--public-only' not in sys.argv
+          for name,h in {'core/Image': 'e24a1033b663151232fbb6335f2b1fc2909711a001bf13fcc9f6e7fe76856928', 'rom/boot.img': '531a48ccd2ae59b78cd230dcdeac8d6f53eba66ac598a75dc50800b0bfe77690', 'rom/vendor_boot.img': '37a718aea406deb3008275da72f05b1e9c21c3ff4e80f9e95e7f853c6e3f87c5', 'review/vendor_boot.img': '415fff85b212740d3bf9e9863dfe0eeda2e95cc02dc4d40600f42a9b3e46fd7c', 'review/dtb.img': 'b93104fce771d544e81dd6414395cd0a0e44aaf2aa40ca17176d8f42a7d477cb', 'review/dtbo.img': 'e78da14c3947c3c16c9a2560689167df70d0c00eaf9cee7d0df234d95ef3166c', 'review/modules.tsv': 'f1aa0c5ed5c4763434bf30e75b1fffb4f41ffdba02de1c818b4dd35721aad202', 'nine/early.load': '29a548e4fb310f1805e62a65b13250ace5fb44805912db00207fe5686d166d51', 'nine/modules.load': '8559bacc05593993b9b44ef435b71ac92f4ae49b1f054d965fd1cb135a6a2fbb', 'nine/vendor_dlkm-v9-UNSIGNED-TEST.img': 'e3e3ed40bf7adff7294407cdb750de8ab1e83293fcfe93fe627b59b6f7b5b485', 'eight/early-modules-LAB.tar.gz': 'ba3d544cdfdf56f631aa78fba52074163a4dcadc82ceaa5edb4a1dce91c749a2'}.items():
+              if name.startswith('rom/') and not local:continue
+              check(sha(P(name).read_bytes())==h,name)
+          early=P('nine/early.load').read_text().splitlines()
+          late=P('nine/modules.load').read_text().splitlines()
+          check(len(early)==101 and len(late)==342 and len(set(early+late))==443,'module lists')
+          rows={r['file']:r for r in csv.DictReader(open('review/modules.tsv'),delimiter='\t')}
+          names={r['module']:f for f,r in rows.items()}
+          done=set()
+          for f in early+late:
+              for dep in rows[f]['depends'].split(','):
+                  if dep:check(names[dep.replace('-','_')] in done,'dependency '+f+' '+dep)
+              done.add(f)
+          files={'.':None,'lib':None,'lib/modules':None}
+          prefix='lib/modules/'
+          with tarfile.open('eight/early-modules-LAB.tar.gz') as tar:
+              for n in early+['modules.dep','modules.load']:
+                  files[prefix+n]=tar.extractfile(prefix+n).read()
+          check(files[prefix+'modules.load']==P('nine/early.load').read_bytes(),'v8/v9 lists')
+          for n in early:
+              check(files[prefix+n]==(P('core/waipio')/n).read_bytes(),'module '+n)
+              check(b'vermagic=6.12.81-android16-' in files[prefix+n],n)
+          for line in files[prefix+'modules.dep'].decode().splitlines():
+              for item in line.replace(':',' ').split():check(item.lstrip('/') in files,item)
+          dtb=P('review/dtb.img').read_bytes()
+          count=0;i=0
+          while i<len(dtb):
+              m,s=struct.unpack_from('>II',dtb,i)
+              check(m==0xd00dfeed and 40<=s<=len(dtb)-i,'DTB extent')
+              i+=s;count+=1
+          check(count==4,'DTB count')
+          def dtprops(z):
+              m,size,i,strings=struct.unpack_from('>4I',z)
+              check(m==0xd00dfeed and size==len(z),'FDT header')
+              stack=[];tree={}
+              while i+4<=size:
+                  t=struct.unpack_from('>I',z,i)[0];i+=4
+                  if t==1:
+                      j=z.index(0,i);stack.append(z[i:j].decode());i=(j+4)&~3
+                      tree['/'.join(stack)]={}
+                  elif t==2:stack.pop()
+                  elif t==3:
+                      n,k=struct.unpack_from('>II',z,i);i+=8
+                      prop=z[strings+k:z.index(0,strings+k)].decode()
+                      tree['/'.join(stack)][prop]=z[i:i+n];i+=(n+3)&~3
+                  elif t==9:return tree
+                  elif t!=4:raise ValueError(t)
+              raise ValueError('truncated FDT')
+          overlay=P('core/waipio/ingres-sm8450-full-overlay.dtbo').read_bytes()
+          check(overlay in P('review/dtbo.img').read_bytes(),'missing overlay')
+          fix=dtprops(overlay)['/__fixups__']
+          check(len(fix)>0,'no external references')
+          for f in sorted(P('core/waipio').glob('waipio*.dtb')):
+              data=f.read_bytes()
+              check(data in dtb,'DTB absent')
+              tree=dtprops(data);symbols=tree['/__symbols__']
+              missing=[k for k in fix if k not in symbols or symbols[k].rstrip(b'\0').decode() not in tree]
+              print(f.name,'references',len(fix),'missing',len(missing),missing[:5])
+              check(not missing,'overlay references')
+          v6=P('review/vendor_boot.img').read_bytes()
+          r6,dt6,_,_=parse_vendor(v6)
+          check(dt6==dtb,'Kleaf DTB')
+          six=unpack(r6)
+          for n in ['modules.alias','modules.softdep']:
+              src=next(v for k,v in six.items() if k.endswith('/'+n))
+              lines=[]
+              for l in src.decode().splitlines():
+                  p=l.split()
+                  if not p or p[0].startswith('#'):continue
+                  name=p[-1] if n=='modules.alias' else p[1]
+                  if names.get(name.replace('-','_')) in early:lines.append(l)
+              files[prefix+n]=(''.join(x+'\n' for x in lines)).encode()
+          # Respect available soft prerequisites before requesting early drivers.
+          early.remove('qcom_hwspinlock.ko')
+          early.insert(early.index('smem.ko'),'qcom_hwspinlock.ko')
+          files[prefix+'modules.load']=('\n'.join(early)+'\n').encode()
+          for f in early:
+              for n in rows[f]['depends'].split(','):
+                  if n:check(early.index(names[n.replace('-','_')])<early.index(f),f)
+          for l in files[prefix+'modules.softdep'].decode().splitlines():
+              p=l.split()
+              if 'pre:' not in p:continue
+              for n in p[p.index('pre:')+1:]:
+                  if n=='post:':break
+                  other=names.get(n.replace('-','_'))
+                  if other not in early:
+                      print('REVIEW unresolved softdep',p[1],n)
+                  else:check(early.index(other)<early.index(names[p[1].replace('-','_')]),l)
+          save('early-v10.load',files[prefix+'modules.load'])
+          conf=P('core/kernel.config').read_text().splitlines()
+          for line in ['CONFIG_DEBUG_INFO_BTF=y','CONFIG_RD_LZ4=y','CONFIG_EROFS_FS_ZIP_ZSTD=y','CONFIG_ZRAM=m','CONFIG_ZSMALLOC=m']:
+              check(line in conf,line)
+          print('ZRAM dependencies',rows['zram.ko']['depends'])
+          print('Charger dependencies',rows['qti_battery_charger.ko']['depends'])
+          check(b'qcom,battery-charger' in dtb and 'qti_battery_charger.ko' in late,'charger')
+          if local:
+              v=P('rom/vendor_boot.img').read_bytes()
+              b=P('rom/boot.img').read_bytes()
+              old,_,table,bc=parse_vendor(v)
+              original=unpack(old)
+              files['first_stage_ramdisk']=None
+              for k in ['first_stage_ramdisk/fstab.qcom',prefix+'modules.blocklist']:files[k]=original[k]
+              check(b'androidboot.hardware=qcom\n' in bc,'hardware')
+              check(b'vendor_dlkm' in files['first_stage_ramdisk/fstab.qcom'],'fstab')
+              for l in files[prefix+'modules.blocklist'].decode().splitlines():
+                  if l.startswith('blocklist '):check(names.get(l.split()[1].replace('-','_')) not in early,l)
+              _,rd=parse_boot(b)
+              init=unpack(rd)
+              check('init' in init and 'kernelsu.ko' not in init,'expected original ramdisk')
+              kernel=P('core/Image').read_bytes()
+              bh=bytearray(b[:4096])
+              put(bh,8,len(kernel))
+              put(bh,1580,0)
+              boot=save('boot-LAB-UNSIGNED.img',bytes(bh)+pad(kernel)+pad(rd))
+              check(parse_boot(boot)==(kernel,rd) and get(boot,1580)==0,'boot verification')
+              ram=archive(files)
+              head=bytearray(v[:4096]);table=bytearray(table)
+              put(head,24,len(ram));put(head,2100,len(dtb));put(table,0,len(ram))
+              vendor=save('vendor_boot-LAB-UNSIGNED.img',bytes(head)+pad(ram)+pad(dtb)+pad(bytes(table))+pad(bc))
+              r,d,t,c=parse_vendor(vendor)
+              check(d==dtb and c==bc and t==table and r==ram,'vendor verification')
+              check(unpack(r)['first_stage_ramdisk/fstab.qcom']==original['first_stage_ramdisk/fstab.qcom'],'fstab')
+              print('Original generic ramdisk SHA256',sha(rd))
+              print('fstab SHA256',sha(original['first_stage_ramdisk/fstab.qcom']))
+              print('Bootconfig SHA256',sha(bc))
+              print('Vendor ramdisk LZ4',len(ram))
+          else:
+              save('modules-only.cpio.lz4',archive(files))
+              print('Public test only. No private ROM, generic boot image or vendor_boot produced.')
+          for label,size,limit in [('vendor_dlkm',P('nine/vendor_dlkm-v9-UNSIGNED-TEST.img').stat().st_size,29118464),('dtbo',P('review/dtbo.img').stat().st_size,25165824)]+([('boot',len(boot),201326592),('vendor_boot',len(vendor),100663296)] if local else []):
+              check(size<=limit,label)
+              print(label,size,'limit',limit,'remaining',limit-size)
+          print('DTB count',count,'early',len(early),'late',len(late),'zram auto', 'zram.ko' in done)
+          print('Static checks only. No AVB signing, no recovery integration, no device tests. DO NOT FLASH.')
+          save('SHA256SUMS',''.join(sha(f.read_bytes())+'  '+f.name+'\n' for f in sorted(out.iterdir())).encode())
+          PY10
+          python3 build10.py --public-only | tee public.log
+          cp public.log lab10/
+          (cd lab10 && sha256sum -c SHA256SUMS)
+      - name: Apply Ingres overlay to all four base trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends device-tree-compiler lz4 cpio
+          lz4 -dc lab10/modules-only.cpio.lz4 | cpio -it > lab10/members.txt
+          test "$(grep -c '\.ko$' lab10/members.txt)" -eq 101
+          count=0
+          for base in core/waipio/waipio*.dtb; do
+            merged="$RUNNER_TEMP/merged-$(basename "$base")"
+            fdtoverlay -i "$base" -o "$merged" core/waipio/ingres-sm8450-full-overlay.dtbo
+            model=$(fdtget -t s "$merged" / model)
+            dtc -q -I dtb -O dts -o "$merged.dts" "$merged"
+            grep -Fq '"xm,gamekey"' "$merged.dts"
+            grep -Fq '"qcom,sn-nci"' "$merged.dts"
+            grep -Fq '"fpc,fpc1020"' "$merged.dts"
+            printf '%s %s\n' "$(basename "$base")" "$model" | tee -a lab10/overlay.txt
+            count=$((count+1))
+          done
+          test "$count" = 4
+          cat lab10/overlay.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload public lab files
+        if: always() && !cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v10-DT-LAB-NOT-FLASHABLE
+          path: lab10/
+          if-no-files-found: warn
+          retention-days: 7
