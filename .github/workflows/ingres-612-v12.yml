@@ -1,0 +1,148 @@
+name: Ingres v12 - zRAM module integration LAB
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Offline 12 GiB profile only (no swap activation)
+        type: choice
+        options: [lz4, zstd]
+        default: lz4
+        required: true
+permissions:
+  actions: read
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch v9 EROFS
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51425679119
+          name: Ingres-v9-EROFS-NOT-FLASHABLE
+          path: nine
+      - name: Fetch successful v11 checks
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51433267356
+          name: Ingres-v11-recovery-LAB-NOT-FLASHABLE
+          path: eleven
+      - name: Rebuild and compare the extracted filesystem
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          echo "e3e3ed40bf7adff7294407cdb750de8ab1e83293fcfe93fe627b59b6f7b5b485  nine/vendor_dlkm-v9-UNSIGNED-TEST.img" | sha256sum -c -
+          cat > plan.py <<'PY12'
+          from pathlib import Path as P
+          import hashlib,sys,struct,csv,json
+          def check(ok,why):
+              if not ok:raise SystemExit(why)
+          def digest(f):return hashlib.sha256(f.read_bytes()).hexdigest()
+          def norm(s):return s.replace('-','_')
+          def info(f):
+              b=f.read_bytes()
+              check(b[:6]==b'\x7fELF\x02\x01' and b[18:20]==b'\xb7\x00',f.name)
+              offset=struct.unpack_from('<Q',b,40)[0]
+              size,num,si=struct.unpack_from('<HHH',b,58)
+              sections=[struct.unpack_from('<IIQQQQIIQQ',b,offset+i*size) for i in range(num)]
+              def raw(h):return b[h[4]:h[4]+h[5]]
+              st=raw(sections[si])
+              sec={st[h[0]:st.index(0,h[0])]:h for h in sections}
+              data=raw(sec[b'.modinfo']).split(b'\0')
+              tags={x.split(b'=',1)[0]:x.split(b'=',1)[1] for x in data if b'=' in x}
+              check(tags[b'vermagic'].startswith(b'6.12.81-android16-'),f.name)
+              return norm(tags[b'name'].decode()),[norm(x) for x in tags.get(b'depends',b'').decode().split(',') if x],int(b'.BTF' in sec)
+          algo=sys.argv[1]
+          check(algo in ('lz4','zstd'),'Only lz4 and zstd were verified')
+          root=P(sys.argv[2])/'lib/modules'
+          out=P(sys.argv[3]);out.mkdir()
+          pins={'nine/vendor_dlkm-v9-UNSIGNED-TEST.img':'e3e3ed40bf7adff7294407cdb750de8ab1e83293fcfe93fe627b59b6f7b5b485',
+          'eleven/early-v10.load':'a83ad456c9a42c0bdfd38cdd6d380dd09012634c834dc8f46eeaf3297cb5d6ea',
+          'eleven/recovery.tsv':'485c1b568cbe09cc88d0f2bf648e95b0082d35ad8f9c24efd7d4a3f2dc891f3c',
+          root/'modules.load':'8559bacc05593993b9b44ef435b71ac92f4ae49b1f054d965fd1cb135a6a2fbb',
+          root/'modules.blocklist':'308e9f8cc2b7487cd9be4f7f306c4623bc0c547607d7b24cedd9567539b6fe00'}
+          for p,h in pins.items():check(digest(P(p))==h,'Unexpected input '+str(p))
+          mods=sorted(root.glob('*.ko'))
+          check(len(mods)==566,'Expected 566 ko files')
+          manifest=''.join(digest(x)+'  '+x.name+'\n' for x in mods)
+          check(hashlib.sha256(manifest.encode()).hexdigest()=='752b7463ebcddbbad91e12efdea627dbe807781a264a634936a061f1ca57182d','Module hash mismatch')
+          (out/'payload.sha256').write_text(manifest)
+          m={x.name:info(x) for x in mods}
+          crc={r['file']:r for r in csv.DictReader(open('eleven/recovery.tsv'),delimiter='\t')}
+          group=['qpace_drv.ko','zsmalloc.ko','zram.ko']
+          for n in group:check(not crc[n]['bad'] and int(crc[n]['imports'])>0,'v11 CRC '+n)
+          early=P('eleven/early-v10.load').read_text().splitlines()
+          old=(root/'modules.load').read_text().splitlines()
+          check(old.count(group[0])==1 and not set(group[1:])&set(old),'Unexpected v9 zram policy')
+          i=old.index(group[0])
+          late=old[:i]+group+old[i+1:]
+          check(len(early)==101 and len(late)==344 and late[-1]=='nxp-nci.ko','Unexpected count or NFC order')
+          removed=[];keep=[];deny=set()
+          for line in (root/'modules.blocklist').read_bytes().splitlines(True):
+              t=line.decode().split('#')[0].split()
+              if len(t)==2 and t[0]=='blocklist':
+                  name=norm(t[1])
+                  if name in ('zram','zsmalloc'):
+                      removed.append(name)
+                      continue
+                  deny.add(name)
+              keep.append(line)
+          check(sorted(removed)==['zram','zsmalloc'],'Unexpected blocklist')
+          seen=set();log=['phase\tposition\tfile\tname\tdepends\tBTF']
+          for stage,files in [('early',early),('late',late)]:
+              for pos,f in enumerate(files,1):
+                  name,deps,btf=m[f]
+                  check(name not in seen and (stage=='early' or name not in deny),'Duplicate or blocked '+f)
+                  check(set(deps)<=seen,'Unresolved '+f+str(set(deps)-seen))
+                  seen.add(name)
+                  log.append(f'{stage}\t{pos}\t{f}\t{name}\t{",".join(deps)}\t{btf}')
+          (out/'load-order.tsv').write_text('\n'.join(log)+'\n')
+          (out/'modules.load').write_text('\n'.join(late)+'\n')
+          (out/'modules.blocklist').write_bytes(b''.join(keep))
+          (out/'mmd-profile.prop.example').write_text('# Offline example only. No automatic application.\nmmd.zram.size=12884901888\nmmd.zram.comp_algorithm='+algo+'\n')
+          (out/'profile.json').write_text(json.dumps(dict(profile=algo,size_bytes=12884901888,profile_applied=False,activation='ROM owner unconfirmed',module_order=group,writeback='unchanged',kernel_default='lz4',btf_ko=sum(v[2] for v in m.values())),indent=2))
+          (out/'summary.txt').write_text('LAB ONLY. Do not flash. 101 early, 344 late, 566 module hashes checked.\nLate module load requests enabled for zsmalloc and zram. No swap activation.\nOffline profile: 12 GiB '+algo+'. Not embedded in EROFS.\n')
+
+          PY12
+          docker run --rm -e PROFILE -v "$GITHUB_WORKSPACE:/work" -w /work debian:trixie-slim bash -euo pipefail -c '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends erofs-utils python3 diffutils
+            fsck.erofs --extract=tree nine/vendor_dlkm-v9-UNSIGNED-TEST.img
+            python3 plan.py "$PROFILE" tree result
+            (cd tree && find . -type f ! -path ./lib/modules/modules.load ! -path ./lib/modules/modules.blocklist -print0 | sort -z | xargs -0 sha256sum) > unchanged.sha256
+            cp result/modules.load result/modules.blocklist tree/lib/modules/
+            mkfs.erofs -T 0 -zzstd,15 -E fragments -C 32768 candidate.img tree
+            fsck.erofs --extract=check candidate.img
+            (cd check && sha256sum -c ../unchanged.sha256 --quiet)
+            (cd check/lib/modules && sha256sum -c ../../../result/payload.sha256 --quiet)
+            cmp result/modules.load check/lib/modules/modules.load
+            cmp result/modules.blocklist check/lib/modules/modules.blocklist
+            size=$(stat -c %s candidate.img)
+            echo "EROFS bytes=$size limit=29118464 remaining=$((29118464-size))" >> result/summary.txt
+            test "$size" -le 29118464
+            mv candidate.img result/vendor_dlkm-v12-UNSIGNED-TEST.img
+            (cd result && sha256sum *.img > SHA256SUMS)
+          ' 2>&1 | tee build.log
+          cat result/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish test image only after successful validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v12-EROFS-NOT-FLASHABLE
+          path: result/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Collect diagnostics after a failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v12-diagnostics
+          path: |
+            build.log
+            result/*.txt
+            result/*.tsv
+          if-no-files-found: warn
