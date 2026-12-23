@@ -1,0 +1,178 @@
+name: Ingres v7 - EROFS integration test from build 6
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download verified kernel set from run 6
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51253847824
+          name: ingres-6.12.81-waipio-NOT-FLASHABLE
+          path: core
+      - name: Download partition reports from run 6
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51253847824
+          name: Ingres-612-integration-NOT-FLASHABLE
+          path: review
+      - name: Select modules and build a test filesystem
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > plan.py <<'PLAN'
+          from pathlib import Path as P
+          import csv,hashlib,shutil,os,sys,struct
+          core=P('core'); review=P('review'); src=core/'waipio'; out=P('v7');out.mkdir(exist_ok=True)
+          def require(ok,msg):
+              if not ok: raise SystemExit(msg)
+          def lines(name):return (review/name).read_text().splitlines()
+          def digest(f):
+              with f.open('rb') as h:return hashlib.file_digest(h,'sha256').hexdigest()
+          def norm(s):return s.replace('-','_')
+          rows={r['file']:r for r in csv.DictReader(open(review/'modules.tsv'),delimiter='\t')}
+          names={norm(r['module']):f for f,r in rows.items()}
+          rel=(core/'release.txt').read_text().strip()
+          require(len(rows)==len(names)==567 and rel.startswith('6.12.81-android16-'),'Unexpected build')
+          require(set(rows)=={p.name for p in src.glob('*.ko')},'Unexpected module files')
+          require(all(r['vermagic'].split()[0]==rel for r in rows.values()),'vermagic mismatch')
+          require(digest(review/'dtbo.img')==digest(src/'dtbo.img'),'DTBO mismatch')
+          with (review/'boot.img').open('rb') as stream:
+              head=stream.read(4096)
+              require(head[:8]==b'ANDROID!' and struct.unpack_from('<I',head,40)[0]==4,'boot header mismatch')
+              require(hashlib.sha256(stream.read(struct.unpack_from('<I',head,8)[0])).hexdigest()==digest(core/'Image'),'Kernel mismatch')
+          conf=(core/'kernel.config').read_text().splitlines()
+          for k in ['DEBUG_INFO_BTF','EROFS_FS','EROFS_FS_ZIP','EROFS_FS_ZIP_ZSTD']:
+              require('CONFIG_'+k+'=y' in conf,k+' disabled')
+          def load(key):return [P(x).name for x in lines(key+'.modules.load') if x.strip()]
+          early=load('vendor_boot'); late=load('vendor_dlkm')
+          extra=set(lines('outside-modules.dep.txt'))
+          require(len(extra)==77 and extra<=rows.keys(),'Missing external modules')
+          deps={f:[names[norm(n)] for n in r['depends'].split(',') if n] for f,r in rows.items()}
+          def closure(items):
+              result=[];done=set();active=set()
+              def visit(f):
+                  if f in done:return
+                  require(f not in active,'Cycle '+f)
+                  active.add(f)
+                  for n in deps[f]:visit(n)
+                  active.remove(f);done.add(f);result.append(f)
+              for f in items:visit(f)
+              return result
+          blocked=set()
+          for k in ['vendor_dlkm','system_dlkm']:
+              for l in lines(k+'.modules.blocklist'):
+                  if l.startswith('blocklist '):blocked.add(norm(l.split()[1]))
+          def deny(f):return norm(rows[f]['module']) in blocked
+          print('early',len(closure(early)), 'late',len(late),'extras',len(extra),'blocked extra',list(filter(deny,extra)),'blocked late',list(filter(deny,late)))
+          print('blocked deps',list(filter(deny,closure(late+sorted(extra)))))
+          def write(name,items):
+              (out/name).write_text(''.join(i+'\n' for i in items))
+          require(deny("kheaders.ko"),"Expected kheaders blocklist")
+          package=closure(early+late+sorted(set(rows)-{"kheaders.ko"}))
+          require(extra<=set(package) and len(package)==566,'Unexpected coverage')
+          key={'msm_kgsl.ko','msm_drm.ko','camera.ko','qca_cld3_qca6490.ko'}
+          require(key<=extra,'Missing critical modules')
+          # Keep all external modules on disk. Explicit startup candidates are separate.
+          manual=set('88XXau.ko hdcp_qseecom_dlkm.ko nxp-nci.ko qce50_dlkm.ko qcedev-mod_dlkm.ko qcrypto-msm_dlkm.ko qrng_dlkm.ko qseecom_dlkm.ko rmnet_mem.ko smcinvoke_dlkm.ko tmecom-intf_dlkm.ko tz_log_dlkm.ko'.split())
+          start=closure([f for f in late if not deny(f)]+sorted(extra-manual))
+          startup=[f for f in start if f not in set(early)]
+          require(not any(deny(f) for f in startup) and key<=set(startup),'Unsafe load plan')
+          write('early-dependencies.txt',sorted(set(closure(early))-set(early)))
+          write('blocklist-conflicts.txt',sorted(filter(deny,late)))
+          write('outside-selection.txt',sorted(rows.keys()-set(package)))
+          write('recovered-77.txt',sorted(extra))
+          write('vendor_boot-original.load',early)
+          write('vendor_dlkm-proposed.load',startup)
+          write('external-not-requested.txt',sorted(extra-set(startup)))
+          write('modules.tsv',['file\tstatus\tbtf\tbytes\tdepends']+[f+'\t'+('early' if f in early else 'late' if f in startup else 'available' if f in package else 'outside')+'\t'+rows[f]['BTF']+'\t'+str((src/f).stat().st_size)+'\t'+rows[f]['depends'] for f in sorted(rows)])
+          root=P('stage/lib/modules')/rel;root.mkdir(parents=True)
+          for f in package:shutil.copyfile(src/f,root/f)
+          write('payload.sha256',[digest(src/f)+'  '+f for f in sorted(package)])
+          write('release.txt',[rel])
+          write('report.txt',['EXPERIMENTAL ONLY - DO NOT FLASH','Input: mati9632/AnyKernel3 run 51253847824','Selected modules: '+str(len(package)), 'Recovered: '+str(len(extra)), 'Proposed late entries: '+str(len(startup)),'BTF sections in selection: '+str(sum(int(rows[f]['BTF']) for f in package)),'Original vendor_boot unchanged. Early tmecom-intf.ko dependency needs review.','Unverified: Android init, SELinux, AVB, DTBO selection, firmware, hardware and ROM compatibility.','No automatic installation. Current layout reference: EliteRomNG.'])
+          for n,limit in [('boot',201326592),('vendor_boot',100663296),('dtbo',25165824),('vendor_dlkm',29118464)]:
+              size=(review/(n+'.img')).stat().st_size
+              with (out/'report.txt').open('a') as h: print(n,'v6 bytes',size,'limit',limit,'fits' if size<=limit else 'TOO LARGE',file=h)
+          PLAN
+          cat > pack.sh <<'PACK'
+          set -euo pipefail
+          export LC_ALL=C
+          echo 'a80d94b26a6f3d8dad294fa6de2c22f2c15aefb126528671d680dbdf59e9f4b4  core/SHA256SUMS
+          8939387e988571e069ac09df8020833fcb9b37ed0ba0ecf045394debb0b6130d  review/SHA256SUMS' | sha256sum -c -
+          for dir in core review; do (cd "$dir" && sha256sum -c SHA256SUMS --quiet); done
+          python3 plan.py
+          rel=$(cat v7/release.txt)
+          mods="stage/lib/modules/$rel"
+          touch "$mods"/{modules.order,modules.builtin,modules.builtin.modinfo}
+          depmod -b "$PWD/stage" "$rel" 2>&1 | tee v7/depmod.log
+          test "$(wc -l < "$mods/modules.dep")" -eq 566
+          python3 - "$mods" <<'PY'
+          from pathlib import Path
+          import sys
+          p=Path(sys.argv[1])
+          for line in (p/'modules.dep').read_text().splitlines():
+              for item in line.replace(':',' ').split():
+                  if not (p/item).is_file():raise SystemExit('Missing dependency '+item)
+          PY
+          dest=image/lib/modules
+          mkdir -p "$dest"
+          cp "$mods"/*.ko "$mods"/modules.{dep,alias,softdep} "$dest/"
+          cp v7/vendor_dlkm-proposed.load "$dest/modules.load"
+          cat review/{vendor,system}_dlkm.modules.blocklist > "$dest/modules.blocklist"
+          chmod 644 "$dest"/*
+          (cd "$dest" && sha256sum -c ../../../v7/payload.sha256 --quiet)
+          (cd image && find . -type f -print0 | sort -z | xargs -0 sha256sum) > v7/tree.sha256
+          limit=29118464
+          for cluster in 32768 65536; do
+              mkfs.erofs -T 0 -zzstd,15 -E fragments -C "$cluster" trial.img image > "v7/mkfs-$cluster.log" 2>&1 || { cat "v7/mkfs-$cluster.log"; exit 1; }
+              fsck.erofs --extract="verify-$cluster" trial.img
+              (cd "verify-$cluster" && sha256sum -c ../v7/tree.sha256 --quiet)
+              size=$(stat -c %s trial.img)
+              echo "EROFS Zstd pcluster=$cluster bytes=$size limit=$limit remaining=$((limit-size))" | tee -a v7/report.txt
+              if (( size <= limit )); then
+                  mv trial.img v7/vendor_dlkm-UNSIGNED-TEST.img
+                  break
+              fi
+              rm trial.img
+          done
+          test -s v7/vendor_dlkm-UNSIGNED-TEST.img || { echo 'Image exceeds partition' >> v7/report.txt; exit 1; }
+          (cd v7 && sha256sum vendor_dlkm-UNSIGNED-TEST.img > SHA256SUMS)
+          PACK
+          mkdir -p v7
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work debian:trixie-slim bash -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends python3 kmod erofs-utils
+            bash pack.sh
+          ' 2>&1 | tee v7/build.log
+      - name: Show size and module coverage
+        if: always()
+        run: |
+          echo '### Ingres v7 • experimental only, do not flash' >> "$GITHUB_STEP_SUMMARY"
+          if test -f v7/report.txt; then cat v7/report.txt >> "$GITHUB_STEP_SUMMARY"; fi
+      - name: Publish test image
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v7-EROFS-UNSIGNED-NOT-FLASHABLE
+          path: v7/vendor_dlkm-UNSIGNED-TEST.img
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish diagnostic files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v7-report
+          path: |
+            v7/
+            !v7/*.img
+          if-no-files-found: warn
+          retention-days: 7
