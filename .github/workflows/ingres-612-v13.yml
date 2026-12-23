@@ -1,0 +1,2120 @@
+name: Ingres v13 | 6.12.81 | built-in ZRAM + LZ4HC + BTF (LAB)
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Full Waipio build, or common kernel test without vendor drivers"
+        type: choice
+        options: [waipio, common]
+        default: waipio
+      rootshield:
+        description: "Compile the passive RootShield 2.0 module using the same Kleaf target"
+        type: boolean
+        default: false
+      log_depth:
+        description: "RootShield event ring size (module notifications retain 64)"
+        type: choice
+        options: ['64','128','256','512','1024']
+        default: '512'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    env:
+      LOG_DEPTH: ${{ inputs.log_depth }}
+      REPORT: ${{ github.workspace }}/report
+      RESULT: ${{ github.workspace }}/result
+      PLATFORM: ${{ github.workspace }}/platform
+      TARGET: ${{ inputs.target }}
+      RS: ${{ inputs.rootshield }}
+    steps:
+      - name: Prepare temporary hosted runner
+        run: |
+          set -euo pipefail
+          mkdir -p "$REPORT" "$RESULT" "$PLATFORM"
+          echo "Experimental Ingres-lab 6.12.81 build. No ROM ramdisk or installation package." >> "$GITHUB_STEP_SUMMARY"
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          # Only unused SDKs on this disposable Ubuntu runner.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev git git-lfs curl unzip zip rsync python3 libelf-dev libssl-dev libncurses-dev libxml2-utils binutils lz4 zstd cpio file bc flex bison kmod dwarves
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP:$PATH"
+          git config --global user.name 'Kernel CI'
+          git config --global user.email 'kernel-ci@example.invalid'
+          git lfs install
+          df -h . | tee "$REPORT/disk-start.txt"
+          curl -fsSL --retry 4 https://storage.googleapis.com/git-repo-downloads/repo -o "$RUNNER_TEMP/repo"
+          chmod +x "$RUNNER_TEMP/repo"
+      - name: Fetch pinned RootShield statistics and indicators
+        if: inputs.rootshield
+        uses: actions/checkout@v4
+        with:
+          repository: mati9632/RootShield
+          ref: a484e2f0a09b821a266253f9ac5b32ea18522f8b
+          path: rootshield-source
+          persist-credentials: false
+      - name: Resolve Android 16 Kleaf tools and pinned Neo sources
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          repo="$RUNNER_TEMP/repo"
+          "$repo" init -q --depth=1 --no-clone-bundle --no-use-superproject -u https://android.googlesource.com/kernel/manifest -b common-android16-6.12
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/ingres.xml <<'XML'
+          <manifest>
+            <remote name="neo" fetch="https://github.com/Ingres-lab/" />
+            <remove-project name="kernel/common" />
+            <remove-project name="kernel/build" />
+            <project name="android_kernel_common" path="common" remote="neo" revision="edeea77c305243b7b2a5dfed7d2c33ad4aae555b" upstream="refs/heads/neo-6.12" clone-depth="1" />
+            <project name="android_build_kernel" path="build/kernel" remote="neo" revision="7cc82bb665d799bcb36a9a06aee8c169af98725d" upstream="refs/heads/neo-6.12" clone-depth="1">
+              <linkfile src="kleaf/bazel.sh" dest="tools/bazel" />
+              <linkfile src="kleaf/bzlmod/bazel.MODULE.bazel" dest="MODULE.bazel" />
+              <linkfile src="kleaf/bzlmod/bazel.WORKSPACE.bzlmod" dest="WORKSPACE.bzlmod" />
+            </project>
+            <project name="kernel_xiaomi_ingres-6.12" path="vendor/xiaomi/sm8450" remote="neo" revision="d4dd5d6f845fc00ac781f8257e8707334d3f6200" upstream="refs/heads/neo-6.12" clone-depth="1" />
+            <project name="kernel_xiaomi_ingres-6.12-modules" path="vendor/xiaomi/sm8450-modules" remote="neo" revision="47ab836280b042100b3148220be57dc195c29d20" upstream="refs/heads/neo-6.12" clone-depth="1" />
+            <project name="kernel_xiaomi_ingres-6.12-devicetrees" path="vendor/xiaomi/sm8450-devicetrees" remote="neo" revision="81b584fa262bbb42d7874506249260b41c8b6b20" upstream="refs/heads/neo-6.12" clone-depth="1" />
+          </manifest>
+          XML
+          cp .repo/local_manifests/ingres.xml "$REPORT/"
+          for attempt in 1 2 3; do
+            if "$repo" sync --no-tags --no-clone-bundle -c -j4 --fail-fast 2>&1 | tee "$REPORT/sync-$attempt.log"; then break; fi
+            if (( attempt == 3 )); then exit 1; fi
+            sleep 15
+          done
+          "$repo" manifest -r -o "$REPORT/manifest.xml"
+          python3 - <<'PY'
+          from xml.etree import ElementTree as ET
+          import subprocess
+          for p in ET.parse('.repo/local_manifests/ingres.xml').findall('project'):
+              actual=subprocess.check_output(['git','-C',p.get('path'),'rev-parse','HEAD'],text=True).strip()
+              if actual != p.get('revision'): raise SystemExit('Revision mismatch: '+p.get('path'))
+          PY
+          test -x tools/bazel
+          test -s MODULE.bazel
+          grep -qx 'VERSION = 6' common/Makefile
+          grep -qx 'PATCHLEVEL = 12' common/Makefile
+          grep -qx 'SUBLEVEL = 81' common/Makefile
+          grep -q 'ingres-sm8450-full-overlay.dtbo' vendor/xiaomi/sm8450-devicetrees/qcom/platform_map.bzl
+          if grep -aq '^version https://git-lfs' common/gki/aarch64/afdo/neo-ingres.afdo; then
+            git -C common lfs pull --include='gki/aarch64/afdo/neo-ingres.afdo'
+          fi
+          test -s common/gki/aarch64/afdo/neo-ingres.afdo
+          if [[ "$RS" == true ]]; then
+            # Add the monitor's export requirements to the existing device-specific list.
+            list=common/gki/aarch64/symbols/neo
+            for symbol in for_each_kernel_tracepoint tracepoint_probe_register tracepoint_probe_unregister register_module_notifier unregister_module_notifier nf_register_net_hook nf_unregister_net_hook init_net skb_copy_bits synchronize_net __get_task_comm ktime_get_mono_fast_ns register_kprobe unregister_kprobe d_path; do
+              if ! grep -Eq "^[[:space:]]+$symbol[[:space:]]*$" "$list"; then printf '  %s\n' "$symbol" >> "$list"; fi
+            done
+            git -C common diff -- gki/aarch64/symbols/neo > "$REPORT/rootshield-symbols.patch"
+          fi
+          cat > "$RUNNER_TEMP/kleaf" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$PLATFORM"
+          cmd=$1
+          shift
+          exec tools/bazel "$cmd" --repo_manifest "$PLATFORM:$REPORT/manifest.xml" --config=stamp --jobs=3 --verbose_failures --//common:neo_debug --btf_debug_info=enable --//build/kernel/kleaf:allow_ddk_unsafe_headers "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/kleaf"
+      - name: Align the Neo debug profile with the 6.12.81 KMI (fix 2)
+        working-directory: ${{ env.PLATFORM }}/common
+        run: |
+          set -euo pipefail
+          debug=arch/arm64/configs/neo_debug.fragment
+          device=arch/arm64/configs/neo_ingres.fragment
+          grep -qx 'CONFIG_PROVE_LOCKING=y' "$debug" || { echo "::error::Unexpected Neo debug profile"; exit 1; }
+          grep -qx 'CONFIG_MEDIA_DIGITAL_TV_SUPPORT=y' "$device"
+          # Lockdep changes the exported entry points for mutexes and SRCU.
+          sed -i 's/^CONFIG_PROVE_LOCKING=y$/# CONFIG_PROVE_LOCKING is not set/' "$debug"
+          printf '%s\n' '# CONFIG_DEBUG_LOCK_ALLOC is not set' >> "$debug"
+          # The pinned Neo symbol list requires dvb_create_media_graph.
+          printf '\n%s\n%s\n' 'CONFIG_MEDIA_CONTROLLER=y' 'CONFIG_MEDIA_CONTROLLER_DVB=y' >> "$device"
+          cp "$debug" "$device" "$REPORT/"
+          git diff -- "$debug" "$device" | tee "$REPORT/neo-kmi.patch"
+
+      - name: Keep the USB media export required by dvb_usb_v2 (fix 3)
+        if: inputs.target == 'waipio'
+        working-directory: ${{ env.PLATFORM }}/common
+        run: |
+          set -euo pipefail
+          list=gki/aarch64/symbols/neo
+          grep -Fxq 'EXPORT_SYMBOL_GPL(__media_device_usb_init);' drivers/media/mc/mc-device.c || {
+            echo "::error::USB media export declaration missing in common"; exit 1;
+          }
+          grep -qx '\[abi_symbol_list\]' "$list"
+          if ! grep -Eq '^[[:space:]]*__media_device_usb_init[[:space:]]*$' "$list"; then
+            printf '\n  __media_device_usb_init\n' >> "$list"
+          fi
+          git diff -- "$list" > "$REPORT/waipio-kmi.patch"
+
+      - name: Configure built-in ZRAM and ZSMALLOC for Ingres v13
+        working-directory: ${{ env.PLATFORM }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY13' | tee "$REPORT/zram-source.txt"
+          from pathlib import Path as P
+          import re
+          def edit(path, old, new):
+              p=P(path)
+              s=p.read_text()
+              if s.count(old)!=1: raise ValueError(f'Unexpected source: {p} / {old}')
+              p.write_text(s.replace(old,new))
+          d='common/arch/arm64/configs/neo_ingres.fragment'
+          edit(d,'CONFIG_ZRAM_DEF_COMP_LZ4=y','''CONFIG_ZRAM=y
+          CONFIG_ZSMALLOC=y
+          CONFIG_ZRAM_BACKEND_LZ4HC=y
+          CONFIG_ZRAM_DEF_COMP_LZ4=y''')
+          edit('common/modules.bzl','        gki_modules_list += _ARM64_GKI_MODULES_LIST','''        gki_modules_list += _ARM64_GKI_MODULES_LIST
+                  gki_modules_list = [m for m in gki_modules_list if m not in ["drivers/block/zram/zram.ko", "mm/zsmalloc.ko"]]''')
+          v='vendor/xiaomi/sm8450/'
+          # The registry creates external modules for BOTH y and m. Inherit from common instead.
+          for k,x in [('ZRAM','m'),('ZSMALLOC','m'),('ZRAM_BACKEND_ZSTD','n'),('ZRAM_WRITEBACK','n'),('ZRAM_MULTI_COMP','n')]:
+              edit(v+'configs/waipio_perf.bzl',f'    "CONFIG_{k}": "{x}",\n','')
+          edit(v+'kleaf-scripts/modules_unprotected.bzl','''    "waipio_perf": [
+                  # keep sorted
+                  "drivers/block/zram/zram.ko",
+                  "mm/zsmalloc.ko",
+              ],''','''    "waipio_perf": [],''')
+          for f in [P('common/drivers/block/zram/Kconfig'),P('common/drivers/block/zram/Makefile'),P('common/drivers/block/zram/zcomp.c')]:
+              print(f, 'LZ4KD references:',len(re.findall('lz4kd',f.read_text(),re.I)))
+              if 'ZRAM_BACKEND_LZ4HC' not in f.read_text(): raise ValueError(str(f))
+          PY13
+          git -C common diff --check
+          git -C common diff -- arch/arm64/configs/neo_ingres.fragment modules.bzl > "$REPORT/v13-common.patch"
+          git -C vendor/xiaomi/sm8450 diff -- configs/waipio_perf.bzl kleaf-scripts/modules_unprotected.bzl > "$REPORT/v13-vendor.patch"
+          cp common/arch/arm64/configs/neo_ingres.fragment "$REPORT/"
+          cat "$REPORT"/v13-*.patch
+
+      - name: Build ARM64 kernel and verify the actual BTF data
+        id: core
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          "$RUNNER_TEMP/kleaf" build //common:kernel_aarch64 2>&1 | tee "$REPORT/core.log"
+          core=bazel-bin/common/kernel_aarch64
+          test -s "$core/Image"
+          test -s "$core/vmlinux"
+          test -s "$core/vmlinux.symvers"
+          export LC_ALL=C
+          readelf -h "$core/vmlinux" | grep 'Machine:.*AArch64'
+          readelf -SW "$core/vmlinux" > "$REPORT/sections.txt"
+          awk '/[[:space:]]\.BTF[[:space:]]+PROGBITS/ {for(i=1;i<=NF;i++) if($i==".BTF" && $(i+4) ~ /[1-9a-fA-F]/) ok=1} END{exit !ok}' "$REPORT/sections.txt"
+          bash common/scripts/extract-ikconfig "$core/Image" > "$REPORT/kernel.config"
+          grep -Fxq 'CONFIG_ZRAM_DEF_COMP="lz4"' "$REPORT/kernel.config"
+          grep -E '^CONFIG_(ZRAM|ZSMALLOC|DEBUG_INFO_BTF|SWAP)' "$REPORT/kernel.config" | tee "$REPORT/zram-final.txt"
+          for opt in SWAP ZRAM ZSMALLOC ZRAM_BACKEND_LZ4 ZRAM_BACKEND_LZ4HC LZ4HC_COMPRESS ZRAM_BACKEND_LZO ZRAM_BACKEND_ZSTD ZRAM_MULTI_COMP ZRAM_WRITEBACK ZRAM_ANDROID_IOCTL DEBUG_INFO_BTF_MODULES ARM64 MODULES MODVERSIONS BPF BPF_SYSCALL DEBUG_INFO_BTF KPROBES NETFILTER TRACEPOINTS; do
+            grep -qx "CONFIG_$opt=y" "$REPORT/kernel.config" || { echo "::error::Missing CONFIG_$opt"; exit 1; }
+          done
+          python3 - <<'PY'
+          import os,re,pathlib
+          image=pathlib.Path('bazel-bin/common/kernel_aarch64/Image').read_bytes()
+          r=re.search(rb'Linux version (6\.12\.81(?:[-+.][^\s\x00]*)?)\s',image)
+          if not r: raise SystemExit('Unexpected kernel release')
+          pathlib.Path(os.environ['REPORT'],'release.txt').write_text(r[1].decode()+'\n')
+          PY
+          cp "$core/Image" "$core/vmlinux.symvers" "$REPORT/kernel.config" "$REPORT/release.txt" "$RESULT/"
+          grep -E '^CONFIG_(KSU|DEBUG_INFO_BTF|DEBUG_INFO_BTF_MODULES|KPROBES|MODVERSIONS|CFI_CLANG|ARM64_4K_PAGES)=' "$REPORT/kernel.config" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Kernel $(cat "$REPORT/release.txt") • ARM64 • .BTF present" >> "$GITHUB_STEP_SUMMARY"
+          (cd "$RESULT"; sha256sum Image) | tee "$REPORT/Image.sha256"
+      - name: Collect KMI diagnostics even if the strict check fails
+        if: always() && !cancelled() && steps.core.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          core=bazel-bin/common/kernel_aarch64
+          if [[ -s "$core/Image" ]]; then
+            bash common/scripts/extract-ikconfig "$core/Image" > "$REPORT/failed-kernel.config"
+          fi
+          for file in "$core/Module.symvers" "$core/vmlinux.symvers"; do
+            if [[ -s "$file" ]]; then
+              awk '$2 ~ /^(dvb_create_media_graph|_+init_srcu_struct|init_srcu_struct|(rt_)?mutex_lock.*)$/ { print $2, $3 }' "$file" > "$REPORT/$(basename "$file").locks.txt"
+            fi
+          done
+      - name: Build matched Waipio DT and vendor modules
+        id: vendor
+        if: inputs.target == 'waipio'
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          # Check the real exports before starting the vendor build.
+          for sym in __media_device_usb_init dvb_create_media_graph; do
+            if ! awk -v sym="$sym" '$2 == sym {print; found=1} END {exit !found}' "$RESULT/vmlinux.symvers" >> "$REPORT/dvb-exports.txt"; then
+              echo "::error::Missing $sym in 6.12.81 vmlinux.symvers. Check waipio-kmi.patch and kernel.config."
+              exit 1
+            fi
+          done
+          # FIX 4: DDK lists the generated CIFS decoder as Bazel source inputs.
+          cifs=vendor/xiaomi/sm8450/fs/smb/client
+          base=cifs_spnego_negtokeninit
+          grammar="common/fs/smb/client/$base.asn1"
+          host="$RUNNER_TEMP/cifs-host"
+          mkdir -p "$host/include/linux"
+          cp common/include/linux/asn1{,_ber_bytecode}.h "$host/include/linux/"
+          gcc -O2 -I"$host/include" common/scripts/asn1_compiler.c -o "$host/asn1_compiler"
+          test -s "$grammar"
+          test -s "$cifs/asn1.c"
+          "$host/asn1_compiler" "$grammar" "$cifs/$base.asn1.c" "$cifs/$base.asn1.h"
+          for src in "$cifs/$base.asn1."{c,h}; do
+            test -s "$src"
+            grep -Fq "${base}_decoder" "$src"
+          done
+          sha256sum "$grammar" "$cifs/$base.asn1."{c,h} | tee "$REPORT/cifs-asn1.sha256"
+          dist="$RUNNER_TEMP/waipio"
+          mkdir -p "$dist"
+          "$RUNNER_TEMP/kleaf" run //vendor/xiaomi/sm8450:waipio_perf_dist -- --destdir="$dist" 2>&1 | tee "$REPORT/waipio.log"
+          find "$dist" -type f -printf '%P\n' | sort > "$REPORT/dist-files.txt"
+          test -s "$dist/dtbo.img"
+          if [[ -f "$dist/Image" ]]; then cmp "$dist/Image" "$RESULT/Image"; fi
+          test -n "$(find "$dist" -name '*.dtb' -size +0c -print -quit)"
+          for name in msm_kgsl msm_drm camera; do
+            test -s "$dist/$name.ko" || { echo "::error::Missing $name.ko"; exit 1; }
+            [[ "$(modinfo -F vermagic "$dist/$name.ko" | cut -d' ' -f1)" == "$(cat "$REPORT/release.txt")" ]]
+          done
+          mkdir -p "$RESULT/waipio"
+          rsync -aL --include='*/' --include='*.ko' --include='*.dtb' --include='*.dtbo' --include='dtbo.img' --include='modules.*' --exclude='*' "$dist/" "$RESULT/waipio/"
+          echo "Waipio vendor modules: $(find "$RESULT/waipio" -name '*.ko' | wc -l)" >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'VERIFY13' | tee "$REPORT/v13-crc.txt"
+          from pathlib import Path as P
+          import os,struct
+          def check(ok,why):
+              if not ok: raise ValueError(why)
+          def get(b,i):return struct.unpack_from('<I',b,i)[0]
+          def elfinfo(data):
+              check(data[:6]==b'\x7fELF\x02\x01' and data[18:20]==b'\xb7\x00','ELF')
+              start=struct.unpack_from('<Q',data,40)[0]
+              width,num,strings=struct.unpack_from('<HHH',data,58)
+              sec=[struct.unpack_from('<IIQQQQIIQQ',data,start+j*width) for j in range(num)]
+              def raw(i):
+                  s=sec[i]
+                  return data[s[4]:s[4]+s[5]]
+              def string(x,o):return x[o:x.index(0,o)].decode()
+              labels=raw(strings)
+              ix={string(labels,s[0]):i for i,s in enumerate(sec)}
+              sym=ix['.symtab'];st=raw(sec[sym][6]);exports={}
+              for off,info,vis,idx,value,size in struct.iter_unpack('<IBBHQQ',raw(sym)):
+                  if st.startswith(b'__crc_',off) and 0<idx<num:
+                      exports[string(st,off)[6:]]=get(data,sec[idx][4]+value)
+              wanted={}
+              if '__version_ext_names' in ix:
+                  keys=raw(ix['__version_ext_names']).rstrip(b'\0').split(b'\0')
+                  nums=list(struct.iter_unpack('<I',raw(ix['__version_ext_crcs'])))
+                  check(len(keys)==len(nums),'versions')
+                  wanted={n.decode():v[0] for n,v in zip(keys,nums)}
+              elif '__versions' in ix:
+                  wanted={n.split(b'\0')[0].decode():v for v,n in struct.iter_unpack('<Q56s',raw(ix['__versions']))}
+              return exports,wanted,raw(ix['.modinfo']).split(b'\0')
+          def has_btf(data):
+              start=struct.unpack_from("<Q",data,40)[0]
+              width,num,strings=struct.unpack_from("<HHH",data,58)
+              sec=[struct.unpack_from("<IIQQQQIIQQ",data,start+j*width) for j in range(num)]
+              labels=sec[strings][4]
+              return any(data.startswith(b".BTF\0",labels+s[0]) and s[5]>0 for s in sec)
+          root=P(os.environ['RESULT'])
+          report=P(os.environ['REPORT'])
+          out=root/'profiles'
+          out.mkdir(exist_ok=True)
+          profiles={'early.load': ['gh_arm_drv.ko', 'qti-regmap-debugfs.ko', 'debug_symbol.ko', 'qcom-scm.ko', 'secure_buffer.ko', 'gh_dbl.ko', 'gh_msgq.ko', 'gh_rm_drv.ko', 'gh_mem_notifier.ko', 'mem_buf_dev.ko', 'msm_dma_iommu_mapping.ko', 'deferred-free-helper.ko', 'qcom_dma_heaps.ko', 'qcom_hwspinlock.ko', 'smem.ko', 'minidump.ko', 'proxy-consumer.ko', 'debug-regulator.ko', 'gdsc-regulator.ko', 'qcom_ipc_logging.ko', 'crm-v2.ko', 'icc-clk.ko', 'clk-qcom.ko', 'clk-dummy.ko', 'cmd-db.ko', 'qcom_rpmh.ko', 'clk-rpmh.ko', 'gcc-sm8450.ko', 'dispcc-sm8450.ko', 'clk-scmi.ko', 'qcom-cpufreq-hw.ko', 'msm_gpi.ko', 'kryo_arm64_edac.ko', 'qseecom_proxy.ko', 'si_core_module.ko', 'i2c-msm-geni.ko', 'icc-bcm-voter.ko', 'icc-debug.ko', 'socinfo.ko', 'icc-rpmh.ko', 'qnoc-qos.ko', 'qnoc-waipio.ko', 'qcom_iommu_util.ko', 'iommu-logger.ko', 'arm_smmu.ko', 'qcom_iommu_debug.ko', 'qcom-pdc.ko', 'qcom_aoss.ko', 'msm_qmp.ko', 'qcom-ipcc.ko', 'qcom-spmi-pmic.ko', 'cqhci.ko', 'tmecom-intf.ko', 'qcom_ice.ko', 'pinctrl-msm.ko', 'sdhci-msm.ko', 'nvmem_qcom-spmi-sdam.ko', 'nvmem_qfprom.ko', 'cpu_phys_log_map.ko', 'qcom_llcc_pmu.ko', 'arm_smmu_pmu.ko', 'phy-qcom-ufs.ko', 'phy-qcom-ufs-qmp-v4-waipio.ko', 'pinctrl-spmi-gpio.ko', 'pinctrl-waipio.ko', 'qcom-dload-mode.ko', 'qcom-reboot-reason.ko', 'rpmh-regulator.ko', 'stub-regulator.ko', 'rtc-pm8xxx.ko', 'sg.ko', 'dcvs_fp.ko', 'qcom-dcvs.ko', 'qcom-pmu-lib.ko', 'mdt_loader.ko', 'gunyah_loader.ko', 'mem_buf_msgq.ko', 'mem_buf.ko', 'mem-prot.ko', 'gic_intr_routing.ko', 'llcc-qcom.ko', 'memory_dump_v2.ko', 'qcom_sdei.ko', 'pmic-pon-log.ko', 'qcom_cpucp.ko', 'sched-walt.ko', 'cpucp_fast.ko', 'qcom_cpu_vendor_hooks.ko', 'qcom_logbuf_boot_log.ko', 'qcom_logbuf_vendor_hooks.ko', 'qcom_wdt_core.ko', 'qcom_soc_wdt.ko', 'spmi-pmic-arb.ko', 'bcl_soc.ko', 'qcom_tsens.ko', 'msm_geni_serial.ko', 'ufshcd-crypto-qti.ko', 'ufs-qcom.ko', 'gh_virt_wdt.ko', 'gh_vcpu_mgr.ko', 'qrtr.ko'], 'modules.load': ['rfkill.ko', 'cfg80211.ko', 'libarc4.ko', 'mac80211.ko', 'mt76.ko', 'mt76-usb.ko', 'mt76x02-lib.ko', 'mt76x02-usb.ko', 'mt76x2-common.ko', 'mt76x2u.ko', 'mt7601u.ko', 'rtw88_core.ko', 'rtw88_usb.ko', 'rtw88_8723x.ko', 'rtw88_8723d.ko', 'rtw88_8723du.ko', 'rtw88_8821c.ko', 'rtw88_8821cu.ko', 'rtw88_8822b.ko', 'rtw88_8822bu.ko', 'rtw88_8822c.ko', 'rtw88_8822cu.ko', 'bluetooth.ko', 'btintel.ko', 'btrtl.ko', 'btmtk.ko', 'btbcm.ko', 'btusb.ko', 'usbserial.ko', 'ch341.ko', 'cp210x.ko', 'mtd.ko', 'chipreg.ko', 'mtd_blkdevs.ko', 'mtdblock.ko', 'mtdoops.ko', 'block2mtd.ko', 'ofpart.ko', 'dvb_usb_v2.ko', 'rtl2830.ko', 'rtl2832.ko', 'rtl2832_sdr.ko', 'mn88472.ko', 'mn88473.ko', 'cxd2841er.ko', 'si2168.ko', 'mxl5005s.ko', 'dvb-usb-rtl28xxu.ko', 'nls_ucs2_utils.ko', 'dns_resolver.ko', 'cifs_arc4.ko', 'cifs_md4.ko', 'netfs.ko', 'cifs.ko', 'pcie-pdc.ko', 'qcom_glink.ko', 'qcom_glink_smem.ko', 'qcom_smd.ko', 'rproc_qcom_common.ko', 'pci-msm-drv.ko', 'mhi.ko', 'mhi_dev_satellite.ko', 'mhi_dev_uci.ko', 'rdbg.ko', 'camcc-sm8450.ko', 'debugcc-sm8450.ko', 'gpucc-sm8450.ko', 'videocc-sm8450.ko', 'qcom-cpufreq-hw-debug.ko', 'qcom_lpm.ko', 'qcom-rng.ko', 'governor_gpubw_mon.ko', 'governor_msm_adreno_tz.ko', 'governor_msm_adreno_ro.ko', 'bam_dma.ko', 'qcom_edac.ko', 'lt9611uxc.ko', 'drm_display_helper.ko', 'hwmon.ko', 'panel_event_notifier.ko', 'qti_amoled_ecm.ko', 'qti_btl.ko', 'coresight.ko', 'coresight-csr.ko', 'coresight-cti.ko', 'qmi_helpers.ko', 'coresight-qmi.ko', 'coresight-dummy.ko', 'coresight-etm4x.ko', 'coresight-funnel.ko', 'coresight-replicator.ko', 'coresight-remote-etm.ko', 'coresight-tmc-sec.ko', 'stm_core.ko', 'coresight-stm.ko', 'coresight-tgu.ko', 'redriver.ko', 'repeater.ko', 'wcd_usbss_i2c.ko', 'dwc3-msm.ko', 'usb_f_qdss.ko', 'coresight-tmc.ko', 'coresight-tpda.ko', 'coresight-tpdm.ko', 'coresight-trace-noc.ko', 'stm_console.ko', 'stm_ftrace.ko', 'stm_heartbeat.ko', 'stm_p_ost.ko', 'stm_p_basic.ko', 'i2c-qcom-geni.ko', 'i3c-master-msm-geni.ko', 'qcom-vadc-common.ko', 'qcom-spmi-adc5-gen3.ko', 'qcom_pdr_msg.ko', 'pdr_interface.ko', 'qti_pmic_glink.ko', 'qti-glink-adc.ko', 'qcom-spmi-adc5.ko', 'fpc1540.ko', 'goodix_tee.ko', 'xiaomifp.ko', 'ir-spi.ko', 'pm8941-pwrkey.ko', 'qti_battery_charger.ko', 'qcom-hv-haptics.ko', 'xm_gamekey.ko', 'aw8697-haptic.ko', 'xiaomi_touch.ko', 'hwid.ko', 'fts_touch_spi.ko', 'atmel_mxt_ts.ko', 'msm_show_resume_irq.ko', 'leds-qcom-flash.ko', 'qcom-pbs.ko', 'leds-qcom-lpg.ko', 'leds-qti-flash.ko', 'ledtrig-pattern.ko', 'leds-qpnp-vibrator-ldo.ko', 'leds-aw22xxx.ko', 'qcom-i2c-pmic.ko', 'qcom-pm8008.ko', 'neo_reboot_trap.ko', 'neo_dpmdump.ko', 'wl2866d.ko', 'eom_driver.ko', 'pci_phy_access.ko', 'phy-qcom-ufs-qrbtc-sdm845.ko', 'phy-qcom-eusb2-repeater.ko', 'phy-qcom-m31-eusb2.ko', 'phy-qcom-qmp-combo.ko', 'phy-qcom-ufs-qmp-v4-cape.ko', 'pinctrl-spmi-mpp.ko', 'reboot-mode.ko', 'qcom-pon.ko', 'qptf.ko', 'qti_power_telemetry.ko', 'qti_ptd_share.ko', 'qcom-amoled-regulator.ko', 'qti-fixed-regulator.ko', 'qti-ocp-notifier.ko', 'qpnp-lcdb-regulator.ko', 'qcom-pm8008-regulator.ko', 'qcom_pil_info.ko', 'qcom_sysmon.ko', 'qcom_q6v5.ko', 'qcom_ramdump.ko', 'qcom_q6v5_pas.ko', 'qcom_glink_spss.ko', 'qcom_spss.ko', 'glink_pkt.ko', 'slimbus.ko', 'slim-qcom-ngd-ctrl.ko', 'bwmon.ko', 'memlat.ko', 'heap_mem_ext_v01.ko', 'msm_memshare.ko', 'sps_drv.ko', 'qpace_drv.ko', 'adsp_sleepmon.ko', 'altmode-glink.ko', 'boot_stats.ko', 'cdsprm.ko', 'charger-ulog-glink.ko', 'cpucp_log.ko', 'dcc_v2.ko', 'gh_ctrl.ko', 'gh_panic_notifier.ko', 'dmesg_dumper.ko', 'eud.ko', 'qcom_fdcvs.ko', 'gh_tlmm_vm_mem_access.ko', 'glink_probe.ko', 'hung_task_enh.ko', 'llcc_heuristics.ko', 'mem-offline.ko', 'mem-hooks.ko', 'microdump_collector.ko', 'msm_show_epoch.ko', 'msm_performance.ko', 'qcom_pd_mapper.ko', 'pmic-glink-debug.ko', 'qcom_cache_allocation.ko', 'qcom_cpuss_sleep_stats_v4.ko', 'qcom_cpuss_sleep_stats.ko', 'qcom_dynamic_ramoops.ko', 'qcom_lpm_monitor.ko', 'qcom_stats.ko', 'qcom_va_minidump.ko', 'qcom_voltage_adj.ko', 'qsee_ipc_irq_bridge.ko', 'qti_battery_debug.ko', 'smp2p.ko', 'smp2p_sleepstate.ko', 'sysmon_subsystem_stats.ko', 'sys_pm_vx.ko', 'fsa4480_i2c.ko', 'qcom-pmic-ecid.ko', 'spmi-pmic-err-debug.ko', 'rq_stats.ko', 'core_hang_detect.ko', 'usb_bam.ko', 'sensors_ssc.ko', 'spi-msm-geni.ko', 'spi-geni-qcom.ko', 'spmi-pmic-arb-debug.ko', 'bcl_pmic5.ko', 'cpu_hotplug.ko', 'ddr_cdev.ko', 'qcom-spmi-temp-alarm.ko', 'qti_cpufreq_cdev.ko', 'qti_devfreq_cdev.ko', 'qti_qmi_cdev.ko', 'qti_qmi_sensor_v2.ko', 'qti_userspace_cdev.ko', 'thermal_config.ko', 'thermal_pause.ko', 'qti_thermal_vendor_hooks.ko', 'msm_lmh_dcvs.ko', 'lmh_stats.ko', 'qcom-spmi-adc-tm5.ko', 'cpu_voltage_cooling.ko', 'sdpm_clk.ko', 'policy_engine.ko', 'mi_thermal_interface.ko', 'hvc_gunyah.ko', 'msm_sharedmem.ko', 'f_fs_ipc_log.ko', 'usb_f_ccid.ko', 'usb_f_cdev.ko', 'usb_f_gsi.ko', 'lvstest.ko', 'ehset.ko', 'phy-generic.ko', 'phy-msm-m31-eusb2.ko', 'phy-msm-ssusb-qmp.ko', 'phy-qcom-emu.ko', 'phy-msm-snps-hs.ko', 'phy-msm-snps-eusb2.ko', 'nb7vpq904m.ko', 'repeater-qti-pmic-eusb2.ko', 'repeater-i2c-eusb2.ko', 'ucsi_qti_glink.ko', 'qcom-spmi-wled.ko', 'gh_irq_lend.ko', 'gh_rm_booster.ko', 'neo_ghunauth.ko', 'gunyah_trace.ko', 'msm_sysstats.ko', 'qrtr-gunyah.ko', 'qrtr-mhi.ko', 'qrtr-smd.ko', 'snd-usb-audio-qmi.ko', 'q6_pdr_dlkm.ko', 'q6_notifier_dlkm.ko', 'snd_event_dlkm.ko', 'gpr_dlkm.ko', 'spf_core_dlkm.ko', 'adsp_loader_dlkm.ko', 'audpkt_ion_dlkm.ko', 'audio_pkt_dlkm.ko', 'audio_prm_dlkm.ko', 'btpower.ko', 'bt_fm_slim.ko', 'msm-mmrm.ko', 'qcom_ipc_lite.ko', 'synx-driver.ko', 'camera.ko', 'cdsp-loader.ko', 'cnss_plat_ipc_qmi_svc.ko', 'cnss_utils.ko', 'cnss_prealloc.ko', 'wlan_firmware_service.ko', 'cnss2.ko', 'cnss_nl.ko', 'cs35l41_dlkm.ko', 'frpc-adsprpc.ko', 'gsim.ko', 'hdmi_dlkm.ko', 'rmnet_mem.ko', 'ipam.ko', 'ipanetm.ko', 'lpass_cdc_dlkm.ko', 'wcd_core_dlkm.ko', 'swr_dlkm.ko', 'swr_ctrl_dlkm.ko', 'lpass_cdc_rx_macro_dlkm.ko', 'lpass_cdc_tx_macro_dlkm.ko', 'lpass_cdc_va_macro_dlkm.ko', 'lpass_cdc_wsa2_macro_dlkm.ko', 'lpass_cdc_wsa_macro_dlkm.ko', 'wcd9xxx_dlkm.ko', 'mbhc_dlkm.ko', 'wcd938x_dlkm.ko', 'wcd937x_dlkm.ko', 'wsa883x_dlkm.ko', 'machine_dlkm.ko', 'msm-eva.ko', 'smcinvoke_dlkm.ko', 'hdcp_qseecom_dlkm.ko', 'msm_ext_display.ko', 'msm_drm.ko', 'msm_kgsl.ko', 'msm_video.ko', 'pinctrl_lpi_dlkm.ko', 'q6_dlkm.ko', 'qca_cld3_qca6490.ko', 'rmnet_ctl.ko', 'rmnet_core.ko', 'rmnet_aps.ko', 'rmnet_offload.ko', 'rmnet_perf.ko', 'rmnet_perf_tether.ko', 'rmnet_sch.ko', 'rmnet_shs.ko', 'rmnet_wlan.ko', 'stub_dlkm.ko', 'swr_dmic_dlkm.ko', 'swr_haptics_dlkm.ko', 'wcd937x_slave_dlkm.ko', 'wcd938x_slave_dlkm.ko', 'nxp-nci.ko'], 'recovery.load': ['gh_arm_drv.ko', 'qti-regmap-debugfs.ko', 'debug_symbol.ko', 'qcom-scm.ko', 'secure_buffer.ko', 'gh_dbl.ko', 'gh_msgq.ko', 'gh_rm_drv.ko', 'gh_mem_notifier.ko', 'mem_buf_dev.ko', 'msm_dma_iommu_mapping.ko', 'deferred-free-helper.ko', 'qcom_dma_heaps.ko', 'qcom_hwspinlock.ko', 'smem.ko', 'minidump.ko', 'proxy-consumer.ko', 'debug-regulator.ko', 'gdsc-regulator.ko', 'qcom_ipc_logging.ko', 'crm-v2.ko', 'icc-clk.ko', 'clk-qcom.ko', 'clk-dummy.ko', 'cmd-db.ko', 'qcom_rpmh.ko', 'clk-rpmh.ko', 'gcc-sm8450.ko', 'dispcc-sm8450.ko', 'clk-scmi.ko', 'qcom-cpufreq-hw.ko', 'msm_gpi.ko', 'kryo_arm64_edac.ko', 'qseecom_proxy.ko', 'si_core_module.ko', 'i2c-msm-geni.ko', 'icc-bcm-voter.ko', 'icc-debug.ko', 'socinfo.ko', 'icc-rpmh.ko', 'qnoc-qos.ko', 'qnoc-waipio.ko', 'qcom_iommu_util.ko', 'iommu-logger.ko', 'arm_smmu.ko', 'qcom_iommu_debug.ko', 'qcom-pdc.ko', 'qcom_aoss.ko', 'msm_qmp.ko', 'qcom-ipcc.ko', 'qcom-spmi-pmic.ko', 'cqhci.ko', 'tmecom-intf.ko', 'qcom_ice.ko', 'pinctrl-msm.ko', 'sdhci-msm.ko', 'nvmem_qcom-spmi-sdam.ko', 'nvmem_qfprom.ko', 'cpu_phys_log_map.ko', 'qcom_llcc_pmu.ko', 'arm_smmu_pmu.ko', 'phy-qcom-ufs.ko', 'phy-qcom-ufs-qmp-v4-waipio.ko', 'pinctrl-spmi-gpio.ko', 'pinctrl-waipio.ko', 'qcom-dload-mode.ko', 'qcom-reboot-reason.ko', 'rpmh-regulator.ko', 'stub-regulator.ko', 'rtc-pm8xxx.ko', 'sg.ko', 'dcvs_fp.ko', 'qcom-dcvs.ko', 'qcom-pmu-lib.ko', 'mdt_loader.ko', 'gunyah_loader.ko', 'mem_buf_msgq.ko', 'mem_buf.ko', 'mem-prot.ko', 'gic_intr_routing.ko', 'llcc-qcom.ko', 'memory_dump_v2.ko', 'qcom_sdei.ko', 'pmic-pon-log.ko', 'qcom_cpucp.ko', 'sched-walt.ko', 'cpucp_fast.ko', 'qcom_cpu_vendor_hooks.ko', 'qcom_logbuf_boot_log.ko', 'qcom_logbuf_vendor_hooks.ko', 'qcom_wdt_core.ko', 'qcom_soc_wdt.ko', 'spmi-pmic-arb.ko', 'bcl_soc.ko', 'qcom_tsens.ko', 'msm_geni_serial.ko', 'ufshcd-crypto-qti.ko', 'ufs-qcom.ko', 'gh_virt_wdt.ko', 'gh_vcpu_mgr.ko', 'qrtr.ko', 'bwmon.ko', 'thermal_pause.ko', 'cpu_hotplug.ko', 'rfkill.ko', 'cfg80211.ko', 'gh_ctrl.ko', 'libarc4.ko', 'mac80211.ko', 'mem-hooks.ko', 'qti-fixed-regulator.ko', 'reboot-mode.ko', 'phy-generic.ko', 'phy-qcom-ufs-qmp-v4-cape.ko', 'mem-offline.ko', 'hwid.ko', 'bcl_pmic5.ko', 'msm_sysstats.ko', 'msm_show_resume_irq.ko', 'pcie-pdc.ko', 'qcom_glink.ko', 'qcom_glink_smem.ko', 'qcom_smd.ko', 'rproc_qcom_common.ko', 'pci-msm-drv.ko', 'mhi.ko', 'mhi_dev_uci.ko', 'pinctrl-spmi-mpp.ko', 'bam_dma.ko', 'qcom_cpuss_sleep_stats.ko', 'cdsp-loader.ko', 'qcom_ramdump.ko', 'qmi_helpers.ko', 'qcom_pdr_msg.ko', 'pdr_interface.ko', 'heap_mem_ext_v01.ko', 'msm_memshare.ko', 'boot_stats.ko', 'smp2p.ko', 'qcom_sysmon.ko', 'qcom_q6v5.ko', 'qcom_pil_info.ko', 'qcom_q6v5_pas.ko', 'adsp_sleepmon.ko', 'sysmon_subsystem_stats.ko', 'qsee_ipc_irq_bridge.ko', 'core_hang_detect.ko', 'rq_stats.ko', 'dcc_v2.ko', 'microdump_collector.ko', 'smp2p_sleepstate.ko', 'sensors_ssc.ko', 'glink_pkt.ko', 'qcom_glink_spss.ko', 'glink_probe.ko', 'qti_pmic_glink.ko', 'qti_battery_debug.ko', 'charger-ulog-glink.ko', 'altmode-glink.ko', 'msm_performance.ko', 'cdsprm.ko', 'fsa4480_i2c.ko', 'msm_show_epoch.ko', 'eud.ko', 'qcom_stats.ko', 'sys_pm_vx.ko', 'msm_ext_display.ko', 'memlat.ko', 'panel_event_notifier.ko', 'hung_task_enh.ko', 'hvc_gunyah.ko', 'frpc-adsprpc.ko', 'rdbg.ko', 'lt9611uxc.ko', 'qcom_va_minidump.ko', 'coresight.ko', 'governor_msm_adreno_tz.ko', 'governor_gpubw_mon.ko', 'governor_msm_adreno_ro.ko', 'msm_kgsl.ko', 'qpace_drv.ko', 'wl2866d.ko', 'qcom-i2c-pmic.ko', 'spi-msm-geni.ko', 'spmi-pmic-arb-debug.ko', 'cnss_plat_ipc_qmi_svc.ko', 'cnss_utils.ko', 'cnss_prealloc.ko', 'wlan_firmware_service.ko', 'cnss2.ko', 'cnss_nl.ko', 'msm_sharedmem.ko', 'phy-qcom-emu.ko', 'eom_driver.ko', 'phy-msm-ssusb-qmp.ko', 'phy-msm-snps-hs.ko', 'repeater.ko', 'phy-msm-snps-eusb2.ko', 'redriver.ko', 'wcd_usbss_i2c.ko', 'dwc3-msm.ko', 'ehset.ko', 'lvstest.ko', 'usb_f_qdss.ko', 'usb_f_ccid.ko', 'usb_f_cdev.ko', 'usb_f_gsi.ko', 'f_fs_ipc_log.ko', 'repeater-i2c-eusb2.ko', 'nb7vpq904m.ko', 'atmel_mxt_ts.ko', 'pm8941-pwrkey.ko', 'aw8697-haptic.ko', 'xiaomifp.ko', 'i3c-master-msm-geni.ko', 'ir-spi.ko', 'qcom_ipc_lite.ko', 'synx-driver.ko', 'qcom-pon.ko', 'qcom-spmi-temp-alarm.ko', 'qti_qmi_sensor_v2.ko', 'qti_qmi_cdev.ko', 'msm_lmh_dcvs.ko', 'cpu_voltage_cooling.ko', 'policy_engine.ko', 'sdpm_clk.ko', 'ddr_cdev.ko', 'qti_userspace_cdev.ko', 'qti_cpufreq_cdev.ko', 'qti_devfreq_cdev.ko', 'mi_thermal_interface.ko', 'btpower.ko', 'slimbus.ko', 'bt_fm_slim.ko', 'qcom_edac.ko', 'qcom-cpufreq-hw-debug.ko', 'qcom_lpm.ko', 'qti_battery_charger.ko', 'leds-qti-flash.ko', 'leds-qpnp-vibrator-ldo.ko', 'leds-aw22xxx.ko', 'sps_drv.ko', 'usb_bam.ko', 'gh_irq_lend.ko', 'qcom-vadc-common.ko', 'qcom-spmi-adc5.ko', 'mtd.ko', 'ofpart.ko', 'chipreg.ko', 'block2mtd.ko', 'mtd_blkdevs.ko', 'mtdblock.ko', 'mtdoops.ko', 'slim-qcom-ngd-ctrl.ko', 'hwmon.ko', 'qti_amoled_ecm.ko', 'coresight-csr.ko', 'coresight-tmc.ko', 'coresight-funnel.ko', 'coresight-replicator.ko', 'stm_core.ko', 'coresight-stm.ko', 'coresight-cti.ko', 'coresight-tpda.ko', 'coresight-tpdm.ko', 'coresight-qmi.ko', 'coresight-dummy.ko', 'coresight-remote-etm.ko', 'coresight-tgu.ko', 'stm_p_basic.ko', 'stm_p_ost.ko', 'stm_console.ko', 'stm_ftrace.ko', 'snd-usb-audio-qmi.ko', 'qrtr-smd.ko', 'qrtr-mhi.ko', 'qrtr-gunyah.ko', 'drm_display_helper.ko', 'smcinvoke_dlkm.ko', 'hdcp_qseecom_dlkm.ko', 'msm-mmrm.ko', 'msm_drm.ko', 'gpucc-sm8450.ko', 'xiaomi_touch.ko', 'fts_touch_spi.ko', 'spi-geni-qcom.ko', 'i2c-qcom-geni.ko'], 'modules.blocklist': ['# SPDX-License-Identifier: GPL-2.0-only', '# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.', '', 'blocklist 8250_of', 'blocklist adc-tm', 'blocklist atomic64_test', 'blocklist dummy-cpufreq', 'blocklist dummy_hcd', 'blocklist e4000', 'blocklist failover', 'blocklist fc0011', 'blocklist fc0012', 'blocklist fc0013', 'blocklist fc2580', 'blocklist ipclite_test', 'blocklist it913x', 'blocklist limits_stat', 'blocklist limits_stress', 'blocklist lkdtm', 'blocklist locktorture', 'blocklist m88rs6000t', 'blocklist max2165', 'blocklist mc44s803', 'blocklist mmrm_test_module', 'blocklist msi001', 'blocklist mt2060', 'blocklist mt2063', 'blocklist mt20xx', 'blocklist mt2131', 'blocklist mt2266', 'blocklist mxl301rf', 'blocklist net_failover', 'blocklist qca_cld3_kiwi', 'blocklist qm1d1b0004', 'blocklist qm1d1c0042', 'blocklist qt1010', 'blocklist r820t', 'blocklist rcutorture', 'blocklist rtc-test', 'blocklist si2157', 'blocklist slc_perfmon', 'blocklist tda18212', 'blocklist tda18218', 'blocklist tda18250', 'blocklist tda18271', 'blocklist tda827x', 'blocklist tda8290', 'blocklist tda9887', 'blocklist tea5761', 'blocklist tea5767', 'blocklist test_user_copy', 'blocklist torture', 'blocklist tua9001', 'blocklist tuner-simple', 'blocklist tuner-types', 'blocklist tuner-xc2028', 'blocklist vmw_vsock_virtio_transport', 'blocklist vmw_vsock_virtio_transport_common', 'blocklist vsock', 'blocklist vsock_diag', 'blocklist xc4000', 'blocklist xc5000', '# SPDX-License-Identifier: GPL-2.0-only', '# Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.', '', 'blocklist can-bcm', 'blocklist can-gw', 'blocklist can-raw', 'blocklist kheaders', 'blocklist ptp_kvm']}
+          for f,lines in profiles.items():
+              (out/f).write_text('\n'.join(lines)+'\n')
+          early=profiles['early.load']
+          late=profiles['modules.load']
+          recovery=profiles['recovery.load']
+          kernel={l.split()[1]:int(l.split()[0],16) for l in (root/'vmlinux.symvers').read_text().splitlines()}
+          exports={}; imports={}; btf=[]
+          release=(root/'release.txt').read_text().strip().encode()
+          for p in sorted((root/'waipio').glob('*.ko')):
+              f=p.name
+              check(f not in ('zram.ko','zsmalloc.ko'),'duplicate '+f)
+              data=p.read_bytes()
+              exports[f],imports[f],meta=elfinfo(data)
+              check(imports[f] and any(x.startswith(b'vermagic='+release+b' ') for x in meta),'versions '+f)
+              if has_btf(data): btf.append(f)
+          check(btf,'no module BTF')
+          (out/'btf-modules.txt').write_text('\n'.join(btf)+'\n')
+          def audit(label,order,strict=True):
+              check(len(order)==len(set(order)),label+' duplicates')
+              sym=kernel.copy();failures=[];total=0
+              if not strict:
+                  for f in order:sym.update(exports[f])
+              log=['file\timports\tbad']
+              for f in order:
+                  check(f in imports,'missing '+f)
+                  missing=[s for s,v in imports[f].items() if sym.get(s)!=v]
+                  failures.extend((f,s) for s in missing)
+                  total+=len(imports[f])
+                  log.append(f+'\t'+str(len(imports[f]))+'\t'+','.join(missing))
+                  sym.update(exports[f])
+              (report/(label+'.tsv')).write_text('\n'.join(log)+'\n')
+              print(label,len(order),total,'unresolved CRC',len(failures),failures[:3])
+              check(not failures,label)
+          audit('all-exports',list(exports),False)
+          audit('boot',early)
+          audit('normal',early+late)
+          audit('recovery',recovery)
+          print('Modules with BTF:',len(btf))
+          VERIFY13
+          cat "$REPORT/v13-crc.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive kernel build components for integration
+        id: package
+        if: always() && steps.core.outcome == 'success' && !cancelled()
+        run: |
+          set -euo pipefail
+          cd "$RESULT"
+          if [[ "${{ steps.vendor.outcome }}" != success ]]; then
+            printf '%s\n' 'Common kernel only. No validated vendor set.' > COMMON-ONLY.txt
+            if [[ -d profiles ]]; then mv profiles "$RUNNER_TEMP/failed-profiles"; fi
+            if [[ -d waipio ]]; then mv waipio "$RUNNER_TEMP/incomplete"; fi
+          fi
+          echo 'Experimental components only. No ROM boot images. Do not flash on 5.10.' > README.txt
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - name: Publish integration files
+        if: always() && steps.package.outcome == 'success' && !cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ingres-v13-6.12.81-${{ steps.vendor.outcome == 'success' && 'waipio' || 'common-only' }}-NOT-FLASHABLE
+          path: ${{ env.RESULT }}
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: Prepare RootShield 2.0 for the 6.12.81 API
+        if: always() && !cancelled() && inputs.rootshield && steps.core.outcome == 'success'
+        id: adapter
+        run: |
+          set -euo pipefail
+          mkdir -p "$PLATFORM/rootshield"
+          cp -r rootshield-source/src "$PLATFORM/rootshield/"
+          cd "$PLATFORM/rootshield"
+          out="$RESULT"
+          for sym in for_each_kernel_tracepoint tracepoint_probe_register tracepoint_probe_unregister nf_register_net_hook nf_unregister_net_hook register_module_notifier unregister_module_notifier; do
+            awk -v sym="$sym" '$2==sym {ok=1} END{exit !ok}' "$out/vmlinux.symvers" || { echo "::error::Missing kernel export $sym"; exit 1; }
+          done
+          # Only use the statistics component and the original indicator lists.
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          # The pinned statistics source declares two unused private counters.
+          # Remove only those exact declarations in this temporary checkout.
+          stats = Path("src/core/statistics.c")
+          code = stats.read_text()
+          for name in ("current_threat_level", "max_threat_level"):
+              decl = f"static atomic_t {name} = ATOMIC_INIT(0);"
+              if code.count(decl) != 1 or code.count(name) != 1:
+                  raise SystemExit(f"Unexpected RootShield counter definition: {name}")
+              code = code.replace(decl, "", 1)
+          stats.write_text(code)
+          def table(file,name):
+              text=Path("src/monitors/"+file+".c").read_text()
+              return re.search(name+r"\[\]\s*=\s*\{([^}]+)\}",text).group(1)
+          ports=[int(x.strip()) for x in table("network_monitor","suspicious_ports").split(",") if x.strip()]
+          paths=re.findall(r'"/[a-zA-Z0-9_./-]+"', table("exec_monitor","suspicious_binaries"))
+          assert len(paths)==10 and len(ports)==7 and all(0<p<65536 for p in ports)
+          Path("indicators.h").write_text("static const char *const rs_paths[] = {"+",".join(paths)+"};\nstatic const unsigned short rs_ports[] = {"+",".join(map(str,ports))+"};\n")
+          PY
+          cat > Kbuild <<'KBUILD'
+          obj-m := rootshield.o
+          rootshield-y := observer.o src/core/statistics.o
+          ccflags-y += -I$(src)/src/include
+          KBUILD
+          case "${LOG_DEPTH:-256}" in
+            64|128|256|512|1024) echo "ccflags-y += -DRS_CAP=${LOG_DEPTH:-256}" >> Kbuild ;;
+            *) echo "::error::Unsupported log depth"; exit 1 ;;
+          esac
+          probes=enabled
+          grep -qx 'CONFIG_KPROBES=y' "$out/kernel.config" || probes=disabled
+          for sym in register_kprobe unregister_kprobe; do
+            if ! awk -v sym="$sym" '$2 == sym {found=1} END {exit !found}' "$out/vmlinux.symvers"; then
+              echo "::warning::Missing $sym in Module.symvers"
+              probes=disabled
+            fi
+          done
+          vfs=disabled
+          if [[ "$probes" == enabled ]]; then
+            echo 'ccflags-y += -DRS_SYSCALLS' >> Kbuild
+            if awk '$2 == "d_path" {found=1} END {exit !found}' "$out/vmlinux.symvers"; then
+              echo 'ccflags-y += -DRS_VFS' >> Kbuild
+              vfs=enabled
+            fi
+          else
+            echo "::warning::Kprobes unavailable. Syscall and file observers will report disabled."
+          fi
+          echo "RootShield 2.0 • VFS build support $vfs • native syscall build support $probes • verify registration on device" >> "$GITHUB_STEP_SUMMARY"
+          cat > observer.c <<'CEND'
+          // SPDX-License-Identifier: GPL-2.0-only
+          // Passive Android adapter for RootShield statistics and indicator lists.
+          #include <linux/module.h>
+          #include <linux/binfmts.h>
+          #include <linux/sched.h>
+          #include <trace/events/sched.h>
+          #include <linux/tracepoint.h>
+          #include <linux/netfilter_ipv4.h>
+          #include <linux/netfilter.h>
+          #include <linux/skbuff.h>
+          #include <linux/netdevice.h>
+          #include <linux/ip.h>
+          #include <net/net_namespace.h>
+          #include <net/ip.h>
+          #include "src/include/statistics.h"
+          #include "indicators.h"
+
+          #include <linux/cred.h>
+          #include <linux/timekeeping.h>
+          #include <linux/spinlock.h>
+          #include <net/sock.h>
+
+          /* Fixed passive policies. Sliding monotonic windows, separate for each UID.
+           * A saturated set drops new keys, never changes the observed operation. */
+          #include <linux/timekeeping.h>
+          #ifndef RS_CAP
+          #define RS_CAP 256
+          #endif
+          #if RS_CAP != 64 && RS_CAP != 128 && RS_CAP != 256 && RS_CAP != 512 && RS_CAP != 1024
+          #error Invalid RS_CAP
+          #endif
+          enum rs_rule_id {
+              RS_PATH_HITS, RS_PORT_HITS, RS_FORK_RATE, RS_HOSTS_WRITE,
+              RS_TRACE_RATE, RS_MODULE_LOAD, RS_LARGE_ALLOC, RS_EXEC_PAGES, RS_POLICY_COUNT
+          };
+          #define RS_PERIOD_NS 10000000000ULL
+          #define RS_WAYS18 4
+          #define RS_SETS18 16
+          #define RS_DEPTH18 32
+          static const unsigned int rs_limit18[RS_POLICY_COUNT] = {3,16,32,1,8,1,1,1};
+          static const unsigned int rs_priority18[RS_POLICY_COUNT] = {2,1,1,3,2,2,1,2};
+          struct rs_window18 {
+              u64 stamps[RS_DEPTH18], last, alert;
+              u32 uid, pos, count;
+              bool reported;
+          };
+          struct rs_notice18 {
+              u64 seq;
+              s64 seconds;
+              u32 rule, uid, pid;
+          };
+          static struct rs_window18 rs_windows[RS_POLICY_COUNT][RS_SETS18][RS_WAYS18];
+          static struct rs_notice18 rs_notices[RS_CAP];
+          static u64 rs_seen18[RS_POLICY_COUNT], rs_hits18[RS_POLICY_COUNT];
+          static u64 rs_alert_seq, rs_untracked;
+          static DEFINE_SPINLOCK(rs_policy_lock);
+          static void rs_evaluate(unsigned int rule, u32 uid, u32 pid)
+          {
+              struct rs_window18 *set, *w = NULL, *free_slot = NULL;
+              struct rs_notice18 *a;
+              unsigned long flags;
+              unsigned int i, limit = rs_limit18[rule];
+              u64 now;
+
+              spin_lock_irqsave(&rs_policy_lock, flags);
+              rs_seen18[rule]++;
+              if (uid == (u32)-1)
+                  goto skip;
+              now = ktime_get_mono_fast_ns();
+              set = rs_windows[rule][(uid * 2654435761U) >> 28];
+              for (i = 0; i < RS_WAYS18; i++) {
+                  if (set[i].count && set[i].uid == uid) {
+                      w = &set[i];
+                      break;
+                  }
+                  if (!set[i].count || (now >= set[i].last && now - set[i].last >= RS_PERIOD_NS))
+                      free_slot = &set[i];
+              }
+              if (!w) {
+                  if (!free_slot)
+                      goto skip;
+                  w = free_slot;
+                  w->uid = uid;
+                  w->count = w->pos = 0;
+                  w->reported = false;
+              }
+              if (w->count && now < w->last)
+                  now = w->last;
+              w->last = now;
+              w->stamps[w->pos] = now;
+              if (++w->pos == limit)
+                  w->pos = 0;
+              if (w->count < limit)
+                  w->count++;
+              if (w->count != limit || now - w->stamps[w->pos] >= RS_PERIOD_NS ||
+                  (w->reported && now - w->alert < RS_PERIOD_NS))
+                  goto out;
+              w->alert = now;
+              w->reported = true;
+              rs_hits18[rule]++;
+              a = &rs_notices[rs_alert_seq % ARRAY_SIZE(rs_notices)];
+              a->seq = ++rs_alert_seq;
+              a->seconds = ktime_get_real_seconds();
+              a->rule = rule;
+              a->uid = uid;
+              a->pid = pid;
+              goto out;
+          skip:
+              rs_untracked++;
+          out:
+              spin_unlock_irqrestore(&rs_policy_lock, flags);
+          }
+
+          /* Fixed slots, 32 per sysfs file. Sequence IDs allow ordering across reads. */
+
+          #define RS_PAGE 32
+          struct rs_record {
+              u64 seq;
+              s64 seconds;
+              u32 pid, uid;
+              unsigned int port;
+              char kind;
+              char name[24];
+          };
+          static struct rs_record rs_ring[RS_CAP];
+          static DEFINE_SPINLOCK(rs_lock);
+          static u64 rs_seq;
+
+          static void rs_append(char kind, const char *name, u32 pid, u32 uid, unsigned int port)
+          {
+              struct rs_record entry = { .kind = kind, .pid = pid, .uid = uid, .port = port };
+              unsigned long flags;
+              unsigned int i;
+              for (i = 0; i < sizeof(entry.name)-1 && name[i]; i++) {
+                  unsigned char c = name[i];
+                  entry.name[i] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                   (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                                   c == ':' || c == '_') ? c : '_';
+              }
+              if (!i)
+                  entry.name[0] = '_';
+              entry.seconds = ktime_get_real_seconds();
+              spin_lock_irqsave(&rs_lock, flags);
+              entry.seq = ++rs_seq;
+              rs_ring[(entry.seq - 1) % RS_CAP] = entry;
+              spin_unlock_irqrestore(&rs_lock, flags);
+          }
+
+          static int rs_read_page(char *buf, unsigned int page)
+          {
+              unsigned int i;
+              int len = 0;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_seq) <= page * 32)
+                  return 0;
+              for (i = page * RS_PAGE; i < (page+1) * RS_PAGE; i++) {
+                  unsigned long flags;
+                  struct rs_record entry;
+                  spin_lock_irqsave(&rs_lock, flags);
+                  entry = rs_ring[i];
+                  spin_unlock_irqrestore(&rs_lock, flags);
+                  if (entry.seq)
+                      len += scnprintf(buf + len, PAGE_SIZE - len, "%llu %lld %c %u %u %u %s\n",
+                                       (unsigned long long)entry.seq, (long long)entry.seconds,
+                                       entry.kind, entry.pid, entry.uid, entry.port, entry.name);
+              }
+              return len;
+          }
+
+          #define RS_EVENTS(N) \
+              static int rs_get##N(char *buf, const struct kernel_param *kp) \
+              { return rs_read_page(buf, N); } \
+              static const struct kernel_param_ops rs_ops##N = { .get = rs_get##N }; \
+              module_param_cb(events##N, &rs_ops##N, NULL, 0400)
+          RS_EVENTS(0);
+          RS_EVENTS(1);
+          RS_EVENTS(2);
+          RS_EVENTS(3);
+          RS_EVENTS(4);
+          RS_EVENTS(5);
+          RS_EVENTS(6);
+          RS_EVENTS(7);
+          #if RS_CAP >= 512
+          RS_EVENTS(8);
+          RS_EVENTS(9);
+          RS_EVENTS(10);
+          RS_EVENTS(11);
+          RS_EVENTS(12);
+          RS_EVENTS(13);
+          RS_EVENTS(14);
+          RS_EVENTS(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_EVENTS(16);
+          RS_EVENTS(17);
+          RS_EVENTS(18);
+          RS_EVENTS(19);
+          RS_EVENTS(20);
+          RS_EVENTS(21);
+          RS_EVENTS(22);
+          RS_EVENTS(23);
+          RS_EVENTS(24);
+          RS_EVENTS(25);
+          RS_EVENTS(26);
+          RS_EVENTS(27);
+          RS_EVENTS(28);
+          RS_EVENTS(29);
+          RS_EVENTS(30);
+          RS_EVENTS(31);
+          #endif
+
+          static struct tracepoint *exec_tp;
+          static atomic64_t execs = ATOMIC64_INIT(0);
+          static atomic64_t packets = ATOMIC64_INIT(0);
+          static atomic64_t modules = ATOMIC64_INIT(0);
+
+          static int show_counts(char *buf, const struct kernel_param *kp)
+          {
+              return scnprintf(buf, PAGE_SIZE,
+                  "exec=%lld exec_matches=%u ipv4_out=%lld port_matches=%u modules_live=%lld\n",
+                  (long long)atomic64_read(&execs), (unsigned int)atomic_read(&rs_stats.exec_violations),
+                  (long long)atomic64_read(&packets), (unsigned int)atomic_read(&rs_stats.network_violations),
+                  (long long)atomic64_read(&modules));
+          }
+          static const struct kernel_param_ops counters_ops = { .get = show_counts };
+          module_param_cb(counters, &counters_ops, NULL, 0444);
+          MODULE_PARM_DESC(counters, "Aggregate events since load. Matches are not verdicts.");
+
+          static void find_exec(struct tracepoint *tp, void *unused)
+          {
+              if (!strcmp(tp->name, "sched_process_exec"))
+                  exec_tp = tp;
+          }
+
+          static void count_exec(void *unused, struct task_struct *task, pid_t old_pid,
+                                 struct linux_binprm *bprm)
+          {
+              unsigned int i;
+              char comm[TASK_COMM_LEN];
+              bool matched = false;
+              atomic64_inc(&execs);
+              if (!bprm || !bprm->filename)
+                  return;
+              for (i = 0; i < ARRAY_SIZE(rs_paths); i++)
+                  if (!strcmp(bprm->filename, rs_paths[i])) {
+                      matched = true;
+                      increment_violation("exec");
+                      break;
+                  }
+              get_task_comm(comm, task);
+              if (matched)
+                  rs_evaluate(RS_PATH_HITS, __kuid_val(current_uid()), task->tgid);
+              rs_append(matched ? 'X' : 'E', comm, task->pid, __kuid_val(current_uid()), 0);
+          }
+
+          /* 32 buckets x 8 permanent slots. No allocation in packet callbacks.
+           * Slots 256 and 257 represent unavailable UID and bucket overflow. */
+          #define RS_BUCKETS 32
+          #define RS_WAYS 8
+          #define RS_UNKNOWN 256
+          #define RS_OVERFLOW 257
+          struct rs_usage {
+              bool used;
+              u32 uid;
+              u64 tx4, rx4, tx6, rx6, tcp, udp, other;
+          };
+          static struct rs_usage usage_table[258];
+          static spinlock_t usage_locks[34];
+
+          static void rs_account(u32 uid, bool tx, bool v6, u8 proto, unsigned int bytes)
+          {
+              unsigned int bucket = uid == (u32)-1 ? 32 : (uid * 2654435761U) >> 27;
+              unsigned int first = bucket == 32 ? RS_UNKNOWN : bucket * RS_WAYS;
+              unsigned int end = bucket == 32 ? RS_UNKNOWN + 1 : first + RS_WAYS;
+              unsigned int i;
+              unsigned long flags;
+              struct rs_usage *row;
+              spin_lock_irqsave(&usage_locks[bucket], flags);
+              for (i = first; i < end; i++)
+                  if (!usage_table[i].used || usage_table[i].uid == uid)
+                      break;
+              if (i == end) {
+                  spin_unlock_irqrestore(&usage_locks[bucket], flags);
+                  bucket = 33;
+                  i = RS_OVERFLOW;
+                  uid = (u32)-1;
+                  spin_lock_irqsave(&usage_locks[bucket], flags);
+              }
+              row = &usage_table[i];
+              row->used = true;
+              row->uid = uid;
+              if (v6) {
+                  if (tx) row->tx6 += bytes;
+                  else row->rx6 += bytes;
+              } else {
+                  if (tx) row->tx4 += bytes;
+                  else row->rx4 += bytes;
+              }
+              if (proto == IPPROTO_TCP) row->tcp++;
+              else if (proto == IPPROTO_UDP) row->udp++;
+              else row->other++;
+              spin_unlock_irqrestore(&usage_locks[bucket], flags);
+          }
+
+          static int rs_usage_page(char *buf, unsigned int page)
+          {
+              unsigned int i;
+              int len = 0;
+              for (i = page * 16; i < (page+1) * 16 && i < ARRAY_SIZE(usage_table); i++) {
+                  unsigned int bucket = i < 256 ? i / RS_WAYS : i - 224;
+                  struct rs_usage r;
+                  unsigned long flags;
+                  spin_lock_irqsave(&usage_locks[bucket], flags);
+                  r = usage_table[i];
+                  spin_unlock_irqrestore(&usage_locks[bucket], flags);
+                  if (!r.used)
+                      continue;
+                  len += scnprintf(buf + len, PAGE_SIZE - len,
+                                   "%c %u %llu %llu %llu %llu %llu %llu %llu\n",
+                                   i == RS_UNKNOWN ? 'U' : i == RS_OVERFLOW ? 'O' : 'A', r.uid,
+                                   (unsigned long long)r.tx4, (unsigned long long)r.rx4,
+                                   (unsigned long long)r.tx6, (unsigned long long)r.rx6,
+                                   (unsigned long long)r.tcp, (unsigned long long)r.udp,
+                                   (unsigned long long)r.other);
+              }
+              return len;
+          }
+
+          #define RS_USAGE(N) \
+              static int rs_usage_get##N(char *buf, const struct kernel_param *kp) \
+              { return rs_usage_page(buf, N); } \
+              static const struct kernel_param_ops rs_usage_ops##N = { .get = rs_usage_get##N }; \
+              module_param_cb(traffic##N, &rs_usage_ops##N, NULL, 0400)
+          RS_USAGE(0);
+          RS_USAGE(1);
+          RS_USAGE(2);
+          RS_USAGE(3);
+          RS_USAGE(4);
+          RS_USAGE(5);
+          RS_USAGE(6);
+          RS_USAGE(7);
+          RS_USAGE(8);
+          RS_USAGE(9);
+          RS_USAGE(10);
+          RS_USAGE(11);
+          RS_USAGE(12);
+          RS_USAGE(13);
+          RS_USAGE(14);
+          RS_USAGE(15);
+          RS_USAGE(16);
+
+          static unsigned int count_packet(struct sk_buff *skb, u32 uid, int offset)
+          {
+              struct iphdr ip;
+              __be16 ports[2];
+              unsigned int i;
+              atomic64_inc(&packets);
+              if (offset < 0 || skb_copy_bits(skb, offset, &ip, sizeof(ip))) {
+                  rs_account(uid, true, false, 0, skb->len);
+                  return NF_ACCEPT;
+              }
+              rs_account(uid, true, false, ip.protocol, skb->len);
+              if (ip.version != 4 || ip.ihl < 5 || (ip.frag_off & htons(IP_OFFSET)) ||
+                  (ip.protocol != IPPROTO_TCP && ip.protocol != IPPROTO_UDP) ||
+                  ntohs(ip.tot_len) < ip.ihl * 4 + sizeof(ports) ||
+                  skb_copy_bits(skb, offset + ip.ihl * 4, ports, sizeof(ports)))
+                  return NF_ACCEPT;
+              for (i = 0; i < ARRAY_SIZE(rs_ports); i++)
+                  if (ntohs(ports[1]) == rs_ports[i]) {
+                      increment_violation("network");
+                      rs_evaluate(RS_PORT_HITS, uid, 0);
+                      rs_append('P', ip.protocol == IPPROTO_TCP ? "TCP" : "UDP", 0, uid, rs_ports[i]);
+                      break;
+                  }
+              return NF_ACCEPT;
+          }
+
+          static unsigned int rs_traffic(void *priv, struct sk_buff *skb,
+                                         const struct nf_hook_state *state)
+          {
+              bool tx = state->hook == NF_INET_LOCAL_OUT;
+              bool v6 = state->pf == NFPROTO_IPV6;
+              struct sock *sk = state->sk;
+              u32 uid = (u32)-1;
+              int offset;
+              u8 proto = 0;
+              if (!skb)
+                  return NF_ACCEPT;
+              if (!sk)
+                  sk = skb->sk;
+              if (sk && sk_fullsock(sk))
+                  uid = __kuid_val(READ_ONCE(sk->sk_uid));
+              offset = skb_network_offset(skb);
+              if (tx && !v6)
+                  return count_packet(skb, uid, offset);
+              if (offset >= 0 && (unsigned int)offset < skb->len)
+                  skb_copy_bits(skb, offset + (v6 ? 6 : 9), &proto, 1);
+              rs_account(uid, tx, v6, proto, skb->len);
+
+              return NF_ACCEPT;
+          }
+
+          #define RS_HOOK(F, H) { .hook = rs_traffic, .pf = F, .hooknum = H, .priority = NF_IP_PRI_FILTER }
+          static const struct nf_hook_ops monitor[] = {
+              RS_HOOK(NFPROTO_IPV4, NF_INET_LOCAL_OUT),
+              RS_HOOK(NFPROTO_IPV4, NF_INET_LOCAL_IN),
+              RS_HOOK(NFPROTO_IPV6, NF_INET_LOCAL_OUT),
+              RS_HOOK(NFPROTO_IPV6, NF_INET_LOCAL_IN)
+          };
+          static unsigned int registered_hooks;
+          static void rs_remove_hooks(void)
+          {
+              while (registered_hooks)
+                  nf_unregister_net_hook(&init_net, &monitor[--registered_hooks]);
+              synchronize_net();
+          }
+          /* A dedicated module notification log survives churn in the exec ring.
+           * Read-only root access. No pointers or module contents are exposed. */
+          struct rs_change19 {
+              u64 seq;
+              s64 seconds;
+              char kind;
+              char name[MODULE_NAME_LEN];
+          };
+          static struct rs_change19 rs_changes19[64];
+          static DEFINE_SPINLOCK(rs_lock19);
+          static u64 rs_seq19;
+
+          static void rs_note19(const struct module *mod, char kind)
+          {
+              struct rs_change19 event = { 0 };
+              unsigned int i;
+              unsigned long flags;
+              event.seconds = ktime_get_real_seconds();
+              event.kind = kind;
+              for (i = 0; i < sizeof(event.name) - 1; i++) {
+                  unsigned char c = mod->name[i];
+                  if (!c)
+                      break;
+                  event.name[i] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                   (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') ? c : '_';
+              }
+              if (!i)
+                  event.name[0] = '_';
+              spin_lock_irqsave(&rs_lock19, flags);
+              event.seq = ++rs_seq19;
+              rs_changes19[(event.seq - 1) % ARRAY_SIZE(rs_changes19)] = event;
+              spin_unlock_irqrestore(&rs_lock19, flags);
+          }
+          static int rs_changes_page(char *buf, unsigned int page)
+          {
+              unsigned int i;
+              int len = 0;
+              if (page >= 64 / 32 || READ_ONCE(rs_seq19) <= page * 32)
+                  return 0;
+              for (i = page * 32; i < (page+1) * 32; i++) {
+                  struct rs_change19 e;
+                  unsigned long flags;
+                  spin_lock_irqsave(&rs_lock19, flags);
+                  e = rs_changes19[i];
+                  spin_unlock_irqrestore(&rs_lock19, flags);
+                  if (e.seq)
+                      len += scnprintf(buf + len, PAGE_SIZE - len, "%llu %lld %c %s\n",
+                                       (unsigned long long)e.seq, (long long)e.seconds, e.kind, e.name);
+              }
+              return len;
+          }
+          static int rs_changes0(char *buf, const struct kernel_param *kp) { return rs_changes_page(buf, 0); }
+          static int rs_changes1(char *buf, const struct kernel_param *kp) { return rs_changes_page(buf, 1); }
+          static const struct kernel_param_ops rs_ch0 = { .get = rs_changes0 };
+          static const struct kernel_param_ops rs_ch1 = { .get = rs_changes1 };
+          module_param_cb(changes0, &rs_ch0, NULL, 0400);
+          module_param_cb(changes1, &rs_ch1, NULL, 0400);
+
+          static int count_module(struct notifier_block *nb, unsigned long state, void *data)
+          {
+              if (state == MODULE_STATE_LIVE) {
+                  struct module *mod = data;
+                  rs_note19(mod, 'L');
+                  atomic64_inc(&modules);
+                  rs_evaluate(RS_MODULE_LOAD, __kuid_val(current_uid()), current->tgid);
+                  rs_append('M', mod->name, current->pid, __kuid_val(current_uid()), 0);
+              } else if (state == MODULE_STATE_GOING) {
+                  struct module *mod = data;
+                  rs_note19(mod, 'G');
+                  rs_append('D', mod->name, current->pid, __kuid_val(current_uid()), 0);
+              }
+              return NOTIFY_DONE;
+          }
+          static struct notifier_block module_events = { .notifier_call = count_module };
+
+          /* UID 0 only. Record the matched rule, never the contents or full user path. */
+          #include <linux/kprobes.h>
+          #include <linux/fs.h>
+          #include <linux/dcache.h>
+          #include <linux/err.h>
+          static int rs_del_rc = -EOPNOTSUPP, rs_move_rc = -EOPNOTSUPP, rs_attr_rc = -EOPNOTSUPP;
+          static int rs_open_rc = -EOPNOTSUPP, rs_write_rc = -EOPNOTSUPP;
+          static atomic64_t rs_opens = ATOMIC64_INIT(0);
+          static atomic64_t rs_writes = ATOMIC64_INIT(0);
+          static atomic64_t rs_path_errors = ATOMIC64_INIT(0);
+          static DEFINE_SPINLOCK(rs_file_lock);
+          static u64 rs_file_seq;
+          struct rs_file_item {
+              u64 seq;
+              s64 seconds;
+              u32 pid;
+              char op;
+              unsigned int rule;
+              char comm[TASK_COMM_LEN];
+          };
+          static struct rs_file_item rs_files[RS_CAP];
+          #ifdef RS_VFS
+          static const struct rs_rule {
+              const char *path;
+              bool tree;
+              bool on_open;
+              bool on_write;
+          } rs_rules[] = {
+              { "/dev/block", true, false, true },
+              { "/system/bin", true, false, true },
+              { "/system/xbin", true, false, true },
+              { "/system/etc/hosts", false, true, true },
+              { "/data/local/tmp", true, false, true },
+              { "/proc/sys", true, false, true },
+              { "/proc/net", true, false, true },
+              { "/proc/kallsyms", false, false, true },
+              { "/proc/modules", false, false, true },
+              { "/proc/kcore", false, true, false },
+              { "/dev/kmem", false, true, false },
+              { "/dev/mem", false, true, false },
+              { "/boot/System.map", false, true, false },
+              { "/sbin/.magisk/block", true, false, true },
+              { "/debug_ramdisk/.magisk/block", true, false, true }
+          };
+          static int rs_file_match(const char *s, bool opening)
+          {
+              unsigned int i;
+              for (i = 0; i < ARRAY_SIZE(rs_rules); i++) {
+                  const struct rs_rule *r = &rs_rules[i];
+                  size_t n;
+                  if (!(opening ? r->on_open : r->on_write))
+                      continue;
+                  n = strlen(r->path);
+                  if (!strncmp(s, r->path, n) && (!s[n] || (r->tree && s[n] == '/')))
+                      return i;
+              }
+              return -1;
+          }
+
+          static void rs_file_emit(char op, unsigned int rule)
+          {
+              struct rs_file_item e = { 0 };
+              unsigned long flags;
+              unsigned int i;
+              e.op = op;
+              e.rule = rule;
+              e.pid = current->pid;
+              e.seconds = ktime_get_real_seconds();
+              /* The current task owns its comm. Avoid taking task_lock in a probe. */
+              for (i = 0; i < TASK_COMM_LEN - 1; i++) {
+                  unsigned char c = READ_ONCE(current->comm[i]);
+                  if (!c)
+                      break;
+                  e.comm[i] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                               (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                               c == '_' || c == ':') ? c : '_';
+              }
+              if (!i)
+                  e.comm[0] = '_';
+              if (op == 'O')
+                  atomic64_inc(&rs_opens);
+              else if (op == 'W')
+                  atomic64_inc(&rs_writes);
+              spin_lock_irqsave(&rs_file_lock, flags);
+              e.seq = ++rs_file_seq;
+              rs_files[(e.seq - 1) % ARRAY_SIZE(rs_files)] = e;
+              spin_unlock_irqrestore(&rs_file_lock, flags);
+              if (op == 'W' && rule == 3)
+                  rs_evaluate(RS_HOSTS_WRITE, 0, current->tgid);
+          }
+          /* No mount path is available at these hooks. Use a distinct no-path rule. */
+          static int rs_unlink_pre(struct kprobe *kp, struct pt_regs *regs)
+          {
+              if (!__kuid_val(current_uid()))
+                  rs_file_emit('U', 15);
+              return 0;
+          }
+          static int rs_rename_pre(struct kprobe *kp, struct pt_regs *regs)
+          {
+              if (!__kuid_val(current_uid()))
+                  rs_file_emit('R', 15);
+              return 0;
+          }
+          static int rs_attr_pre(struct kprobe *kp, struct pt_regs *regs)
+          {
+              const struct iattr *attr = (const struct iattr *)regs->regs[2];
+              unsigned int mask;
+              if (__kuid_val(current_uid()) || !attr)
+                  return 0;
+              mask = READ_ONCE(attr->ia_valid);
+              if (mask & ATTR_MODE)
+                  rs_file_emit('M', 15);
+              if (mask & (ATTR_UID | ATTR_GID))
+                  rs_file_emit('C', 15);
+              return 0;
+          }
+          static struct kprobe rs_unlink_kp = {
+              .symbol_name = "security_inode_unlink", .pre_handler = rs_unlink_pre
+          };
+          static struct kprobe rs_rename_kp = {
+              .symbol_name = "security_inode_rename", .pre_handler = rs_rename_pre
+          };
+          static struct kprobe rs_attr_kp = {
+              .symbol_name = "security_inode_setattr", .pre_handler = rs_attr_pre
+          };
+          static void rs_note_file(const struct path *path, bool opening)
+          {
+              char buf[320], *name;
+              int rule;
+              if (!path || !path->dentry || !path->mnt || !d_inode(path->dentry))
+                  return;
+              if (path->dentry->d_op && path->dentry->d_op->d_dname)
+                  return;
+              name = d_path(path, buf, sizeof(buf));
+              if (IS_ERR(name)) {
+                  atomic64_inc(&rs_path_errors);
+                  return;
+              }
+              rule = rs_file_match(name, opening);
+              if (rule < 0)
+                  return;
+              rs_file_emit(opening ? 'O' : 'W', rule);
+          }
+          static int rs_probe_open(struct kprobe *kp, struct pt_regs *regs)
+          {
+              if (__kuid_val(current_uid()) == 0)
+                  rs_note_file((const struct path *)regs->regs[0], true);
+              return 0;
+          }
+          static int rs_probe_write(struct kprobe *kp, struct pt_regs *regs)
+          {
+              struct file *file;
+              if (__kuid_val(current_uid()) != 0)
+                  return 0;
+              file = (struct file *)regs->regs[0];
+              if (file)
+                  rs_note_file(&file->f_path, false);
+              return 0;
+          }
+          static struct kprobe rs_open_probe = {
+              .symbol_name = "vfs_open", .pre_handler = rs_probe_open
+          };
+          static struct kprobe rs_write_probe = {
+              .symbol_name = "vfs_write", .pre_handler = rs_probe_write
+          };
+          #endif
+          static void rs_files_start(void)
+          {
+          #ifdef RS_VFS
+              rs_open_rc = register_kprobe(&rs_open_probe);
+              rs_write_rc = register_kprobe(&rs_write_probe);
+              rs_del_rc = register_kprobe(&rs_unlink_kp);
+              rs_move_rc = register_kprobe(&rs_rename_kp);
+              rs_attr_rc = register_kprobe(&rs_attr_kp);
+          #endif
+              pr_info("RootShield: passive VFS status open=%d write=%d\n", rs_open_rc, rs_write_rc);
+          }
+          static void rs_files_stop(void)
+          {
+          #ifdef RS_VFS
+              if (!rs_attr_rc)
+                  unregister_kprobe(&rs_attr_kp);
+              if (!rs_move_rc)
+                  unregister_kprobe(&rs_rename_kp);
+              if (!rs_del_rc)
+                  unregister_kprobe(&rs_unlink_kp);
+              if (!rs_write_rc)
+                  unregister_kprobe(&rs_write_probe);
+              if (!rs_open_rc)
+                  unregister_kprobe(&rs_open_probe);
+          #endif
+          }
+          static int rs_fs_info(char *buf, const struct kernel_param *kp)
+          {
+              return scnprintf(buf, PAGE_SIZE, "FS15 %d %d %lld %lld %lld %d %d %d\n",
+                               rs_open_rc, rs_write_rc, (long long)atomic64_read(&rs_opens),
+                               (long long)atomic64_read(&rs_writes),
+                               (long long)atomic64_read(&rs_path_errors), rs_del_rc, rs_move_rc, rs_attr_rc);
+          }
+          static const struct kernel_param_ops rs_fs_ops = { .get = rs_fs_info };
+          module_param_cb(fsinfo, &rs_fs_ops, NULL, 0400);
+          static int rs_fs_page(char *buf, unsigned int page)
+          {
+              int len = 0;
+              unsigned int i;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_file_seq) <= page * 32)
+                  return 0;
+              for (i = page * 32; i < (page+1) * 32; i++) {
+                  struct rs_file_item e;
+                  unsigned long flags;
+                  spin_lock_irqsave(&rs_file_lock, flags);
+                  e = rs_files[i];
+                  spin_unlock_irqrestore(&rs_file_lock, flags);
+                  if (e.seq)
+                      len += scnprintf(buf + len, PAGE_SIZE - len, "%llu %lld %c %u %u %s\n",
+                                       (unsigned long long)e.seq, (long long)e.seconds,
+                                       e.op, e.pid, e.rule, e.comm);
+              }
+              return len;
+          }
+          static int rs_fs0(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 0); }
+          static const struct kernel_param_ops rs_fs0_ops = { .get = rs_fs0 };
+          module_param_cb(files0, &rs_fs0_ops, NULL, 0400);
+          static int rs_fs1(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 1); }
+          static const struct kernel_param_ops rs_fs1_ops = { .get = rs_fs1 };
+          module_param_cb(files1, &rs_fs1_ops, NULL, 0400);
+          static int rs_fs2(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 2); }
+          static const struct kernel_param_ops rs_fs2_ops = { .get = rs_fs2 };
+          module_param_cb(files2, &rs_fs2_ops, NULL, 0400);
+          static int rs_fs3(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 3); }
+          static const struct kernel_param_ops rs_fs3_ops = { .get = rs_fs3 };
+          module_param_cb(files3, &rs_fs3_ops, NULL, 0400);
+          static int rs_fs4(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 4); }
+          static const struct kernel_param_ops rs_fs4_ops = { .get = rs_fs4 };
+          module_param_cb(files4, &rs_fs4_ops, NULL, 0400);
+          static int rs_fs5(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 5); }
+          static const struct kernel_param_ops rs_fs5_ops = { .get = rs_fs5 };
+          module_param_cb(files5, &rs_fs5_ops, NULL, 0400);
+          static int rs_fs6(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 6); }
+          static const struct kernel_param_ops rs_fs6_ops = { .get = rs_fs6 };
+          module_param_cb(files6, &rs_fs6_ops, NULL, 0400);
+          static int rs_fs7(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 7); }
+          static const struct kernel_param_ops rs_fs7_ops = { .get = rs_fs7 };
+          module_param_cb(files7, &rs_fs7_ops, NULL, 0400);
+          #if RS_CAP >= 512
+          static int rs_fs8(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 8); }
+          static const struct kernel_param_ops rs_fs8_ops = { .get = rs_fs8 };
+          module_param_cb(files8, &rs_fs8_ops, NULL, 0400);
+          static int rs_fs9(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 9); }
+          static const struct kernel_param_ops rs_fs9_ops = { .get = rs_fs9 };
+          module_param_cb(files9, &rs_fs9_ops, NULL, 0400);
+          static int rs_fs10(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 10); }
+          static const struct kernel_param_ops rs_fs10_ops = { .get = rs_fs10 };
+          module_param_cb(files10, &rs_fs10_ops, NULL, 0400);
+          static int rs_fs11(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 11); }
+          static const struct kernel_param_ops rs_fs11_ops = { .get = rs_fs11 };
+          module_param_cb(files11, &rs_fs11_ops, NULL, 0400);
+          static int rs_fs12(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 12); }
+          static const struct kernel_param_ops rs_fs12_ops = { .get = rs_fs12 };
+          module_param_cb(files12, &rs_fs12_ops, NULL, 0400);
+          static int rs_fs13(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 13); }
+          static const struct kernel_param_ops rs_fs13_ops = { .get = rs_fs13 };
+          module_param_cb(files13, &rs_fs13_ops, NULL, 0400);
+          static int rs_fs14(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 14); }
+          static const struct kernel_param_ops rs_fs14_ops = { .get = rs_fs14 };
+          module_param_cb(files14, &rs_fs14_ops, NULL, 0400);
+          static int rs_fs15(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 15); }
+          static const struct kernel_param_ops rs_fs15_ops = { .get = rs_fs15 };
+          module_param_cb(files15, &rs_fs15_ops, NULL, 0400);
+          #endif
+          #if RS_CAP >= 1024
+          static int rs_fs16(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 16); }
+          static const struct kernel_param_ops rs_fs16_ops = { .get = rs_fs16 };
+          module_param_cb(files16, &rs_fs16_ops, NULL, 0400);
+          static int rs_fs17(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 17); }
+          static const struct kernel_param_ops rs_fs17_ops = { .get = rs_fs17 };
+          module_param_cb(files17, &rs_fs17_ops, NULL, 0400);
+          static int rs_fs18(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 18); }
+          static const struct kernel_param_ops rs_fs18_ops = { .get = rs_fs18 };
+          module_param_cb(files18, &rs_fs18_ops, NULL, 0400);
+          static int rs_fs19(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 19); }
+          static const struct kernel_param_ops rs_fs19_ops = { .get = rs_fs19 };
+          module_param_cb(files19, &rs_fs19_ops, NULL, 0400);
+          static int rs_fs20(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 20); }
+          static const struct kernel_param_ops rs_fs20_ops = { .get = rs_fs20 };
+          module_param_cb(files20, &rs_fs20_ops, NULL, 0400);
+          static int rs_fs21(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 21); }
+          static const struct kernel_param_ops rs_fs21_ops = { .get = rs_fs21 };
+          module_param_cb(files21, &rs_fs21_ops, NULL, 0400);
+          static int rs_fs22(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 22); }
+          static const struct kernel_param_ops rs_fs22_ops = { .get = rs_fs22 };
+          module_param_cb(files22, &rs_fs22_ops, NULL, 0400);
+          static int rs_fs23(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 23); }
+          static const struct kernel_param_ops rs_fs23_ops = { .get = rs_fs23 };
+          module_param_cb(files23, &rs_fs23_ops, NULL, 0400);
+          static int rs_fs24(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 24); }
+          static const struct kernel_param_ops rs_fs24_ops = { .get = rs_fs24 };
+          module_param_cb(files24, &rs_fs24_ops, NULL, 0400);
+          static int rs_fs25(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 25); }
+          static const struct kernel_param_ops rs_fs25_ops = { .get = rs_fs25 };
+          module_param_cb(files25, &rs_fs25_ops, NULL, 0400);
+          static int rs_fs26(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 26); }
+          static const struct kernel_param_ops rs_fs26_ops = { .get = rs_fs26 };
+          module_param_cb(files26, &rs_fs26_ops, NULL, 0400);
+          static int rs_fs27(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 27); }
+          static const struct kernel_param_ops rs_fs27_ops = { .get = rs_fs27 };
+          module_param_cb(files27, &rs_fs27_ops, NULL, 0400);
+          static int rs_fs28(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 28); }
+          static const struct kernel_param_ops rs_fs28_ops = { .get = rs_fs28 };
+          module_param_cb(files28, &rs_fs28_ops, NULL, 0400);
+          static int rs_fs29(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 29); }
+          static const struct kernel_param_ops rs_fs29_ops = { .get = rs_fs29 };
+          module_param_cb(files29, &rs_fs29_ops, NULL, 0400);
+          static int rs_fs30(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 30); }
+          static const struct kernel_param_ops rs_fs30_ops = { .get = rs_fs30 };
+          module_param_cb(files30, &rs_fs30_ops, NULL, 0400);
+          static int rs_fs31(char *buf, const struct kernel_param *kp) { return rs_fs_page(buf, 31); }
+          static const struct kernel_param_ops rs_fs31_ops = { .get = rs_fs31 };
+          module_param_cb(files31, &rs_fs31_ops, NULL, 0400);
+          #endif
+          /* Process leaders only. PPID and UID describe the instant of observation. */
+          struct rs_life {
+              u64 seq;
+              s64 seconds;
+              u32 pid, ppid, uid;
+              char op, comm[TASK_COMM_LEN];
+          };
+          static struct rs_life rs_lives[RS_CAP];
+          static DEFINE_SPINLOCK(rs_life_lock);
+          static u64 rs_life_seq, rs_started, rs_exited;
+          static struct tracepoint *rs_fork_tp, *rs_exit_tp;
+          static int rs_fork_rc = -ENOENT, rs_exit_rc = -ENOENT;
+          static void rs_life_add(struct task_struct *task, char op)
+          {
+              struct rs_life e = { 0 };
+              struct task_struct *parent;
+              unsigned long flags;
+              unsigned int i;
+              if (task->pid != task->tgid)
+                  return;
+              e.pid = task->tgid;
+              e.op = op;
+              e.seconds = ktime_get_real_seconds();
+              rcu_read_lock();
+              parent = rcu_dereference(task->real_parent);
+              e.ppid = parent ? READ_ONCE(parent->tgid) : 0;
+              e.uid = __kuid_val(__task_cred(task)->uid);
+              rcu_read_unlock();
+              for (i = 0; i < TASK_COMM_LEN - 1; i++) {
+                  unsigned char c = READ_ONCE(task->comm[i]);
+                  if (!c)
+                      break;
+                  e.comm[i] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                               (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                               c == '_' || c == ':') ? c : '_';
+              }
+              if (!i)
+                  e.comm[0] = '_';
+              spin_lock_irqsave(&rs_life_lock, flags);
+              e.seq = ++rs_life_seq;
+              if (op == 'F')
+                  rs_started++;
+              else
+                  rs_exited++;
+              rs_lives[(e.seq - 1) % ARRAY_SIZE(rs_lives)] = e;
+              spin_unlock_irqrestore(&rs_life_lock, flags);
+              if (op == 'F')
+                  rs_evaluate(RS_FORK_RATE, e.uid, e.pid);
+          }
+          static void rs_on_fork(void *data, struct task_struct *parent, struct task_struct *child)
+          {
+              rs_life_add(child, 'F');
+          }
+          static void rs_on_exit(void *data, struct task_struct *task)
+          {
+              rs_life_add(task, 'X');
+          }
+          static void rs_find_life(struct tracepoint *tp, void *data)
+          {
+              if (!strcmp(tp->name, "sched_process_fork"))
+                  rs_fork_tp = tp;
+              if (!strcmp(tp->name, "sched_process_exit"))
+                  rs_exit_tp = tp;
+          }
+          static void rs_life_start(void)
+          {
+              for_each_kernel_tracepoint(rs_find_life, NULL);
+              if (rs_fork_tp)
+                  rs_fork_rc = tracepoint_probe_register(rs_fork_tp, rs_on_fork, NULL);
+              if (rs_exit_tp)
+                  rs_exit_rc = tracepoint_probe_register(rs_exit_tp, rs_on_exit, NULL);
+              pr_info("RootShield: fork=%d exit=%d\n", rs_fork_rc, rs_exit_rc);
+          }
+          static void rs_life_stop(void)
+          {
+              if (!rs_fork_rc)
+                  tracepoint_probe_unregister(rs_fork_tp, rs_on_fork, NULL);
+              if (!rs_exit_rc)
+                  tracepoint_probe_unregister(rs_exit_tp, rs_on_exit, NULL);
+              tracepoint_synchronize_unregister();
+          }
+          static int rs_life_info(char *buf, const struct kernel_param *kp)
+          {
+              unsigned long flags;
+              u64 a, b;
+              spin_lock_irqsave(&rs_life_lock, flags);
+              a = rs_started;
+              b = rs_exited;
+              spin_unlock_irqrestore(&rs_life_lock, flags);
+              return scnprintf(buf, PAGE_SIZE, "L15 %d %d %llu %llu\n", rs_fork_rc, rs_exit_rc,
+                               (unsigned long long)a, (unsigned long long)b);
+          }
+          static const struct kernel_param_ops rs_life_ops = { .get = rs_life_info };
+          module_param_cb(lifeinfo, &rs_life_ops, NULL, 0400);
+          static int rs_life_page(char *buf, unsigned int page)
+          {
+              int len = 0;
+              unsigned int i;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_life_seq) <= page * 32)
+                  return 0;
+              for (i = page * 32; i < (page+1) * 32; i++) {
+                  struct rs_life e;
+                  unsigned long flags;
+                  spin_lock_irqsave(&rs_life_lock, flags);
+                  e = rs_lives[i];
+                  spin_unlock_irqrestore(&rs_life_lock, flags);
+                  if (e.seq)
+                      len += scnprintf(buf + len, PAGE_SIZE - len, "%llu %lld %c %u %u %u %s\n",
+                                       (unsigned long long)e.seq, (long long)e.seconds, e.op,
+                                       e.pid, e.ppid, e.uid, e.comm);
+              }
+              return len;
+          }
+          #define RS_LIFE(N) \
+              static int rs_life_get##N(char *buf, const struct kernel_param *kp) \
+              { return rs_life_page(buf, N); } \
+              static const struct kernel_param_ops rs_life_ops##N = { .get = rs_life_get##N }; \
+              module_param_cb(life##N, &rs_life_ops##N, NULL, 0400)
+          RS_LIFE(0);
+          RS_LIFE(1);
+          RS_LIFE(2);
+          RS_LIFE(3);
+          RS_LIFE(4);
+          RS_LIFE(5);
+          RS_LIFE(6);
+          RS_LIFE(7);
+          #if RS_CAP >= 512
+          RS_LIFE(8);
+          RS_LIFE(9);
+          RS_LIFE(10);
+          RS_LIFE(11);
+          RS_LIFE(12);
+          RS_LIFE(13);
+          RS_LIFE(14);
+          RS_LIFE(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_LIFE(16);
+          RS_LIFE(17);
+          RS_LIFE(18);
+          RS_LIFE(19);
+          RS_LIFE(20);
+          RS_LIFE(21);
+          RS_LIFE(22);
+          RS_LIFE(23);
+          RS_LIFE(24);
+          RS_LIFE(25);
+          RS_LIFE(26);
+          RS_LIFE(27);
+          RS_LIFE(28);
+          RS_LIFE(29);
+          RS_LIFE(30);
+          RS_LIFE(31);
+          #endif
+
+          /* Native AArch64 syscall entry only. No arguments or return values collected. */
+          #define RS_SC_N 6
+          struct rs_sc_event {
+              u64 seq;
+              s64 seconds;
+              u32 pid, tid, index;
+              char comm[TASK_COMM_LEN];
+          };
+          static struct rs_sc_event rs_sc_ring[RS_CAP];
+          static DEFINE_SPINLOCK(rs_sc_lock);
+          static u64 rs_sc_seq, rs_sc_counts[RS_SC_N];
+          static int rs_sc_rc[RS_SC_N] = { [0 ... RS_SC_N-1] = -EOPNOTSUPP };
+          #ifdef RS_SYSCALLS
+          static void rs_sc_record(unsigned int index)
+          {
+              struct rs_sc_event event = { 0 };
+              unsigned long flags;
+              unsigned int i;
+
+              if (__kuid_val(current_uid()) != 0)
+                  return;
+              event.pid = current->tgid;
+              event.tid = current->pid;
+              event.index = index;
+              event.seconds = ktime_get_real_seconds();
+              for (i = 0; i < TASK_COMM_LEN - 1; i++) {
+                  unsigned char c = READ_ONCE(current->comm[i]);
+                  if (!c)
+                      break;
+                  event.comm[i] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                   (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                                   c == '_' || c == ':') ? c : '_';
+              }
+              if (!i)
+                  event.comm[0] = '_';
+              spin_lock_irqsave(&rs_sc_lock, flags);
+              rs_sc_counts[index]++;
+              event.seq = ++rs_sc_seq;
+              rs_sc_ring[(event.seq - 1) % ARRAY_SIZE(rs_sc_ring)] = event;
+              spin_unlock_irqrestore(&rs_sc_lock, flags);
+              if (index == 0)
+                  rs_evaluate(RS_TRACE_RATE, 0, event.pid);
+          }
+          static struct kprobe rs_sc_probes[RS_SC_N];
+          static int rs_sc_pre(struct kprobe *kp, struct pt_regs *regs)
+          {
+              unsigned int i;
+              for (i = 0; i < RS_SC_N; i++) {
+                  if (kp == &rs_sc_probes[i]) {
+                      rs_sc_record(i);
+                      break;
+                  }
+              }
+              return 0;
+          }
+          static struct kprobe rs_sc_probes[RS_SC_N] = {
+              { .symbol_name = "__arm64_sys_ptrace", .pre_handler = rs_sc_pre },
+              { .symbol_name = "__arm64_sys_capset", .pre_handler = rs_sc_pre },
+              { .symbol_name = "__arm64_sys_prctl", .pre_handler = rs_sc_pre },
+              { .symbol_name = "__arm64_sys_mount", .pre_handler = rs_sc_pre },
+              { .symbol_name = "__arm64_sys_init_module", .pre_handler = rs_sc_pre },
+              { .symbol_name = "__arm64_sys_finit_module", .pre_handler = rs_sc_pre }
+          };
+          #endif
+          static void rs_sc_start(void)
+          {
+              unsigned int active_count = 0;
+          #ifdef RS_SYSCALLS
+              unsigned int i;
+              for (i = 0; i < RS_SC_N; i++) {
+                  rs_sc_rc[i] = register_kprobe(&rs_sc_probes[i]);
+                  if (!rs_sc_rc[i])
+                      active_count++;
+              }
+          #endif
+              pr_info("RootShield: native ARM64 syscall observers %u/6 active\n", active_count);
+          }
+          static void rs_sc_stop(void)
+          {
+          #ifdef RS_SYSCALLS
+              unsigned int i;
+              for (i = 0; i < RS_SC_N; i++)
+                  if (!rs_sc_rc[i])
+                      unregister_kprobe(&rs_sc_probes[i]);
+          #endif
+          }
+          static int rs_sc_info(char *buf, const struct kernel_param *kp)
+          {
+              u64 counts[RS_SC_N];
+              unsigned long flags;
+              unsigned int i;
+              int len = 0;
+              spin_lock_irqsave(&rs_sc_lock, flags);
+              memcpy(counts, rs_sc_counts, sizeof(counts));
+              spin_unlock_irqrestore(&rs_sc_lock, flags);
+              for (i = 0; i < RS_SC_N; i++)
+                  len += scnprintf(buf + len, PAGE_SIZE - len, "SC16 %u %d %llu\n",
+                                   i, rs_sc_rc[i], (unsigned long long)counts[i]);
+              return len;
+          }
+          static const struct kernel_param_ops rs_sc_info_ops = { .get = rs_sc_info };
+          module_param_cb(scinfo, &rs_sc_info_ops, NULL, 0400);
+          static int rs_sc_page(char *buf, unsigned int page)
+          {
+              unsigned int i;
+              int len = 0;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_sc_seq) <= page * 32)
+                  return 0;
+              for (i = page * 32; i < (page+1) * 32; i++) {
+                  unsigned long flags;
+                  struct rs_sc_event e;
+                  spin_lock_irqsave(&rs_sc_lock, flags);
+                  e = rs_sc_ring[i];
+                  spin_unlock_irqrestore(&rs_sc_lock, flags);
+                  if (e.seq)
+                      len += scnprintf(buf + len, PAGE_SIZE - len, "%llu %lld %u %u %u %s\n",
+                                       (unsigned long long)e.seq, (long long)e.seconds,
+                                       e.index, e.pid, e.tid, e.comm);
+              }
+              return len;
+          }
+          #define RS_SC_PAGE(N) \
+              static int rs_sc_get##N(char *buf, const struct kernel_param *kp) \
+              { return rs_sc_page(buf, N); } \
+              static const struct kernel_param_ops rs_sc_ops##N = { .get = rs_sc_get##N }; \
+              module_param_cb(scpage##N, &rs_sc_ops##N, NULL, 0400)
+          RS_SC_PAGE(0);
+          RS_SC_PAGE(1);
+          RS_SC_PAGE(2);
+          RS_SC_PAGE(3);
+          RS_SC_PAGE(4);
+          RS_SC_PAGE(5);
+          RS_SC_PAGE(6);
+          RS_SC_PAGE(7);
+          #if RS_CAP >= 512
+          RS_SC_PAGE(8);
+          RS_SC_PAGE(9);
+          RS_SC_PAGE(10);
+          RS_SC_PAGE(11);
+          RS_SC_PAGE(12);
+          RS_SC_PAGE(13);
+          RS_SC_PAGE(14);
+          RS_SC_PAGE(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_SC_PAGE(16);
+          RS_SC_PAGE(17);
+          RS_SC_PAGE(18);
+          RS_SC_PAGE(19);
+          RS_SC_PAGE(20);
+          RS_SC_PAGE(21);
+          RS_SC_PAGE(22);
+          RS_SC_PAGE(23);
+          RS_SC_PAGE(24);
+          RS_SC_PAGE(25);
+          RS_SC_PAGE(26);
+          RS_SC_PAGE(27);
+          RS_SC_PAGE(28);
+          RS_SC_PAGE(29);
+          RS_SC_PAGE(30);
+          RS_SC_PAGE(31);
+          #endif
+
+          /* RootShield memory telemetry, no kernel addresses or memory contents. */
+          #include <linux/interrupt.h>
+          #include <trace/events/kmem.h>
+          struct rs_mem_item {
+              u64 seq, bytes;
+              s64 seconds;
+              u32 pid, tid, kind;
+              char comm[TASK_COMM_LEN];
+          };
+          static struct rs_mem_item rs_mem_ring[RS_CAP];
+          static DEFINE_SPINLOCK(rs_mem_lock);
+          static u64 rs_mem_seq, rs_mem_totals[3];
+          static int rs_mem_state[3] = { -ENOENT, -EOPNOTSUPP, -EOPNOTSUPP };
+          static struct tracepoint *rs_mem_tp;
+
+          static void rs_mem_record(unsigned int kind, u64 bytes)
+          {
+              struct rs_mem_item e = { 0 };
+              unsigned long flags;
+              unsigned int i;
+
+              if (in_interrupt() || __kuid_val(current_uid()) != 0)
+                  return;
+              e.kind = kind;
+              e.bytes = bytes;
+              e.pid = current->tgid;
+              e.tid = current->pid;
+              e.seconds = ktime_get_real_seconds();
+              for (i = 0; i < TASK_COMM_LEN - 1; i++) {
+                  unsigned char c = READ_ONCE(current->comm[i]);
+                  if (!c)
+                      break;
+                  e.comm[i] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                               (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                               c == '_' || c == ':') ? c : '_';
+              }
+              if (!i)
+                  e.comm[0] = '_';
+              spin_lock_irqsave(&rs_mem_lock, flags);
+              rs_mem_totals[kind]++;
+              e.seq = ++rs_mem_seq;
+              rs_mem_ring[(e.seq - 1) % ARRAY_SIZE(rs_mem_ring)] = e;
+              spin_unlock_irqrestore(&rs_mem_lock, flags);
+              if (kind < 2)
+                  rs_evaluate(kind ? RS_EXEC_PAGES : RS_LARGE_ALLOC, 0, e.pid);
+          }
+
+          static void rs_alloc_event(void *data, unsigned long site, const void *ptr,
+                                     size_t requested, size_t actual, gfp_t flags, int node)
+          {
+              if (requested > 10UL * 1024 * 1024)
+                  rs_mem_record(0, requested);
+          }
+          static void rs_find_alloc(struct tracepoint *tp, void *unused)
+          {
+              if (!strcmp(tp->name, "kmalloc"))
+                  rs_mem_tp = tp;
+          }
+          #ifdef RS_SYSCALLS
+          static int rs_mem_x_entry(struct kprobe *kp, struct pt_regs *regs)
+          {
+              int pages = (int)regs->regs[1];
+              if (pages > 0)
+                  rs_mem_record(1, (u64)pages * PAGE_SIZE);
+              return 0;
+          }
+          static int rs_mem_rw_entry(struct kprobe *kp, struct pt_regs *regs)
+          {
+              int pages = (int)regs->regs[1];
+              if (pages > 0)
+                  rs_mem_record(2, (u64)pages * PAGE_SIZE);
+              return 0;
+          }
+          static struct kprobe rs_mem_x = { .symbol_name = "set_memory_x", .pre_handler = rs_mem_x_entry };
+          static struct kprobe rs_mem_rw = { .symbol_name = "set_memory_rw", .pre_handler = rs_mem_rw_entry };
+          #endif
+          static void rs_mem_start(void)
+          {
+              check_trace_callback_type_kmalloc(rs_alloc_event);
+              for_each_kernel_tracepoint(rs_find_alloc, NULL);
+              if (rs_mem_tp)
+                  rs_mem_state[0] = tracepoint_probe_register(rs_mem_tp, rs_alloc_event, NULL);
+          #ifdef RS_SYSCALLS
+              rs_mem_state[1] = register_kprobe(&rs_mem_x);
+              rs_mem_state[2] = register_kprobe(&rs_mem_rw);
+          #endif
+              pr_info("RootShield: memory kmalloc=%d X=%d RW=%d\n",
+                      rs_mem_state[0], rs_mem_state[1], rs_mem_state[2]);
+          }
+          static void rs_mem_stop(void)
+          {
+          #ifdef RS_SYSCALLS
+              if (!rs_mem_state[2])
+                  unregister_kprobe(&rs_mem_rw);
+              if (!rs_mem_state[1])
+                  unregister_kprobe(&rs_mem_x);
+          #endif
+              if (!rs_mem_state[0]) {
+                  tracepoint_probe_unregister(rs_mem_tp, rs_alloc_event, NULL);
+                  tracepoint_synchronize_unregister();
+              }
+          }
+          static int rs_mem_info(char *buf, const struct kernel_param *kp)
+          {
+              unsigned long flags;
+              u64 counts[3];
+              spin_lock_irqsave(&rs_mem_lock, flags);
+              memcpy(counts, rs_mem_totals, sizeof(counts));
+              spin_unlock_irqrestore(&rs_mem_lock, flags);
+              return scnprintf(buf, PAGE_SIZE, "MEM17 %d %d %d %llu %llu %llu\n",
+                               rs_mem_state[0], rs_mem_state[1], rs_mem_state[2],
+                               (unsigned long long)counts[0], (unsigned long long)counts[1],
+                               (unsigned long long)counts[2]);
+          }
+          static const struct kernel_param_ops rs_mem_info_ops = { .get = rs_mem_info };
+          module_param_cb(meminfo, &rs_mem_info_ops, NULL, 0400);
+          static int rs_mem_page(char *buf, unsigned int page)
+          {
+              unsigned int i;
+              int len = 0;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_mem_seq) <= page * 32)
+                  return 0;
+              for (i = page * 32; i < (page+1) * 32; i++) {
+                  unsigned long flags;
+                  struct rs_mem_item e;
+                  spin_lock_irqsave(&rs_mem_lock, flags);
+                  e = rs_mem_ring[i];
+                  spin_unlock_irqrestore(&rs_mem_lock, flags);
+                  if (e.seq)
+                      len += scnprintf(buf + len, PAGE_SIZE - len, "%llu %lld %u %u %u %llu %s\n",
+                                       (unsigned long long)e.seq, (long long)e.seconds,
+                                       e.kind, e.pid, e.tid, (unsigned long long)e.bytes, e.comm);
+              }
+              return len;
+          }
+          #define RS_MEM_PAGE(N) \
+              static int rs_mem_get##N(char *buf, const struct kernel_param *kp) \
+              { return rs_mem_page(buf, N); } \
+              static const struct kernel_param_ops rs_mem_ops##N = { .get = rs_mem_get##N }; \
+              module_param_cb(mempage##N, &rs_mem_ops##N, NULL, 0400)
+          RS_MEM_PAGE(0);
+          RS_MEM_PAGE(1);
+          RS_MEM_PAGE(2);
+          RS_MEM_PAGE(3);
+          RS_MEM_PAGE(4);
+          RS_MEM_PAGE(5);
+          RS_MEM_PAGE(6);
+          RS_MEM_PAGE(7);
+          #if RS_CAP >= 512
+          RS_MEM_PAGE(8);
+          RS_MEM_PAGE(9);
+          RS_MEM_PAGE(10);
+          RS_MEM_PAGE(11);
+          RS_MEM_PAGE(12);
+          RS_MEM_PAGE(13);
+          RS_MEM_PAGE(14);
+          RS_MEM_PAGE(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_MEM_PAGE(16);
+          RS_MEM_PAGE(17);
+          RS_MEM_PAGE(18);
+          RS_MEM_PAGE(19);
+          RS_MEM_PAGE(20);
+          RS_MEM_PAGE(21);
+          RS_MEM_PAGE(22);
+          RS_MEM_PAGE(23);
+          RS_MEM_PAGE(24);
+          RS_MEM_PAGE(25);
+          RS_MEM_PAGE(26);
+          RS_MEM_PAGE(27);
+          RS_MEM_PAGE(28);
+          RS_MEM_PAGE(29);
+          RS_MEM_PAGE(30);
+          RS_MEM_PAGE(31);
+          #endif
+
+          static int rs_policy_info(char *buf, const struct kernel_param *kp)
+          {
+              int status[RS_POLICY_COUNT] = { 0, 0, rs_fork_rc, rs_write_rc,
+                  rs_sc_rc[0], 0, rs_mem_state[0], rs_mem_state[1] };
+              unsigned long flags;
+              unsigned int i;
+              u64 seen[RS_POLICY_COUNT], hits[RS_POLICY_COUNT], skipped;
+              int len;
+              spin_lock_irqsave(&rs_policy_lock, flags);
+              memcpy(seen, rs_seen18, sizeof(seen));
+              memcpy(hits, rs_hits18, sizeof(hits));
+              skipped = rs_untracked;
+              spin_unlock_irqrestore(&rs_policy_lock, flags);
+              len = scnprintf(buf, PAGE_SIZE, "RULE18 %llu\n", (unsigned long long)skipped);
+              for (i = 0; i < RS_POLICY_COUNT; i++)
+                  len += scnprintf(buf + len, PAGE_SIZE - len, "R %u %d %u %u %llu %llu\n",
+                                   i, status[i], rs_limit18[i], rs_priority18[i],
+                                   (unsigned long long)seen[i], (unsigned long long)hits[i]);
+              return len;
+          }
+          static const struct kernel_param_ops rs_policy_ops = { .get = rs_policy_info };
+          module_param_cb(ruleinfo, &rs_policy_ops, NULL, 0400);
+          static int rs_alert_page(char *buf, unsigned int page)
+          {
+              unsigned int i;
+              int len = 0;
+              if (page >= RS_CAP / 32 || READ_ONCE(rs_alert_seq) <= page * 32)
+                  return 0;
+              for (i = page * 32; i < (page+1) * 32; i++) {
+                  unsigned long flags;
+                  struct rs_notice18 a;
+                  spin_lock_irqsave(&rs_policy_lock, flags);
+                  a = rs_notices[i];
+                  spin_unlock_irqrestore(&rs_policy_lock, flags);
+                  if (a.seq)
+                      len += scnprintf(buf + len, PAGE_SIZE - len, "%llu %lld %u %u %u\n",
+                                       (unsigned long long)a.seq, (long long)a.seconds,
+                                       a.rule, a.uid, a.pid);
+              }
+              return len;
+          }
+          #define RS_ALERT_PAGE(N) \
+              static int rs_alert_get##N(char *buf, const struct kernel_param *kp) \
+              { return rs_alert_page(buf, N); } \
+              static const struct kernel_param_ops rs_alert_ops##N = { .get = rs_alert_get##N }; \
+              module_param_cb(alertpage##N, &rs_alert_ops##N, NULL, 0400)
+          RS_ALERT_PAGE(0);
+          RS_ALERT_PAGE(1);
+          RS_ALERT_PAGE(2);
+          RS_ALERT_PAGE(3);
+          RS_ALERT_PAGE(4);
+          RS_ALERT_PAGE(5);
+          RS_ALERT_PAGE(6);
+          RS_ALERT_PAGE(7);
+          #if RS_CAP >= 512
+          RS_ALERT_PAGE(8);
+          RS_ALERT_PAGE(9);
+          RS_ALERT_PAGE(10);
+          RS_ALERT_PAGE(11);
+          RS_ALERT_PAGE(12);
+          RS_ALERT_PAGE(13);
+          RS_ALERT_PAGE(14);
+          RS_ALERT_PAGE(15);
+          #endif
+          #if RS_CAP >= 1024
+          RS_ALERT_PAGE(16);
+          RS_ALERT_PAGE(17);
+          RS_ALERT_PAGE(18);
+          RS_ALERT_PAGE(19);
+          RS_ALERT_PAGE(20);
+          RS_ALERT_PAGE(21);
+          RS_ALERT_PAGE(22);
+          RS_ALERT_PAGE(23);
+          RS_ALERT_PAGE(24);
+          RS_ALERT_PAGE(25);
+          RS_ALERT_PAGE(26);
+          RS_ALERT_PAGE(27);
+          RS_ALERT_PAGE(28);
+          RS_ALERT_PAGE(29);
+          RS_ALERT_PAGE(30);
+          RS_ALERT_PAGE(31);
+          #endif
+
+          /* Only registration results and aggregate counters, no process information. */
+          #include <generated/utsrelease.h>
+          static u64 rs_boot20;
+          static bool rs_ready20;
+          static int rs_health20(char *buf, const struct kernel_param *kp)
+          {
+              const int states[] = {
+                  0, 0, registered_hooks == ARRAY_SIZE(monitor) ? 0 : -ENODEV,
+                  rs_fork_rc, rs_exit_rc, rs_open_rc, rs_write_rc, rs_del_rc,
+                  rs_move_rc, rs_attr_rc, rs_sc_rc[0], rs_sc_rc[1], rs_sc_rc[2],
+                  rs_sc_rc[3], rs_sc_rc[4], rs_sc_rc[5], rs_mem_state[0],
+                  rs_mem_state[1], rs_mem_state[2]
+              };
+              const u64 sequences[] = {
+                  READ_ONCE(rs_seq), READ_ONCE(rs_file_seq), READ_ONCE(rs_life_seq),
+                  READ_ONCE(rs_sc_seq), READ_ONCE(rs_mem_seq), READ_ONCE(rs_alert_seq),
+                  READ_ONCE(rs_seq19)
+              };
+              const size_t allocated = sizeof(rs_ring) + sizeof(rs_files) + sizeof(rs_lives)
+                  + sizeof(rs_sc_ring) + sizeof(rs_mem_ring) + sizeof(rs_notices)
+                  + sizeof(rs_changes19) + sizeof(rs_windows) + sizeof(usage_table);
+              unsigned int i, uid_count = 0;
+              int len;
+              if (!READ_ONCE(rs_ready20))
+                  return -EAGAIN;
+              for (i = 0; i < RS_UNKNOWN; i++)
+                  if (READ_ONCE(usage_table[i].used))
+                      uid_count++;
+              len = scnprintf(buf, PAGE_SIZE, "RS20 %s %u %zu %llu %u %llu %llu\n",
+                              UTS_RELEASE, RS_CAP, allocated,
+                              (unsigned long long)(ktime_get_seconds() - rs_boot20), uid_count,
+                              (unsigned long long)READ_ONCE(rs_untracked),
+                              (unsigned long long)atomic64_read(&rs_path_errors));
+              for (i = 0; i < ARRAY_SIZE(states); i++)
+                  len += scnprintf(buf + len, PAGE_SIZE - len, "S %u %d\n", i, states[i]);
+              for (i = 0; i < ARRAY_SIZE(sequences); i++)
+                  len += scnprintf(buf + len, PAGE_SIZE - len, "B %u %llu\n", i,
+                                   (unsigned long long)sequences[i]);
+              return len;
+          }
+          static const struct kernel_param_ops rs_health_ops = { .get = rs_health20 };
+          module_param_cb(health, &rs_health_ops, NULL, 0400);
+
+          static int __init observer_start(void)
+          {
+              int ret;
+              unsigned int i;
+              for (i = 0; i < ARRAY_SIZE(usage_locks); i++)
+                  spin_lock_init(&usage_locks[i]);
+              check_trace_callback_type_sched_process_exec(count_exec);
+              check_trace_callback_type_sched_process_fork(rs_on_fork);
+              check_trace_callback_type_sched_process_exit(rs_on_exit);
+              init_statistics();
+              for_each_kernel_tracepoint(find_exec, NULL);
+              if (!exec_tp)
+                  return -ENOENT;
+              ret = tracepoint_probe_register(exec_tp, count_exec, NULL);
+              if (ret)
+                  return ret;
+              ret = register_module_notifier(&module_events);
+              if (ret)
+                  goto remove_exec;
+              for (i = 0; i < ARRAY_SIZE(monitor); i++) {
+                  ret = nf_register_net_hook(&init_net, &monitor[i]);
+                  if (ret)
+                      goto remove_hooks;
+                  registered_hooks++;
+              }
+              rs_files_start();
+              rs_life_start();
+              rs_sc_start();
+              rs_mem_start();
+              rs_boot20 = ktime_get_seconds();
+              WRITE_ONCE(rs_ready20, true);
+              pr_info("RootShield: passive ARM64 observer active (2.0, UID accounting)\n");
+              return 0;
+          remove_hooks:
+              rs_remove_hooks();
+              unregister_module_notifier(&module_events);
+          remove_exec:
+              tracepoint_probe_unregister(exec_tp, count_exec, NULL);
+              tracepoint_synchronize_unregister();
+              return ret;
+          }
+
+          static void __exit observer_stop(void)
+          {
+              WRITE_ONCE(rs_ready20, false);
+              rs_mem_stop();
+              rs_sc_stop();
+              rs_life_stop();
+              rs_files_stop();
+              rs_remove_hooks();
+              unregister_module_notifier(&module_events);
+              tracepoint_probe_unregister(exec_tp, count_exec, NULL);
+              tracepoint_synchronize_unregister();
+          }
+          module_init(observer_start);
+          module_exit(observer_stop);
+          MODULE_LICENSE("GPL");
+          MODULE_DESCRIPTION("RootShield ARM64 monitor-only test adapter for Ingres Android 16 GKI 6.12.81");
+          MODULE_VERSION("2.0");
+          CEND
+          cat > Makefile <<'MAKE'
+          .PHONY: all modules modules_install clean
+          all: modules
+          modules modules_install clean:
+          	$(MAKE) -C $(KERNEL_SRC) M=$(M) O=$(O) $@
+          MAKE
+          cat > BUILD.bazel <<'BZL'
+          load("//build/kernel/kleaf:kernel.bzl", "kernel_module")
+          kernel_module(
+              name = "monitor",
+              srcs = glob(["src/include/**/*.h"]) + [
+                  "Kbuild", "Makefile", "observer.c", "indicators.h", "src/core/statistics.c",
+              ],
+              outs = ["rootshield.ko"],
+              kernel_build = "//common:kernel_aarch64",
+          )
+          BZL
+          tar -czf "$REPORT/adapter.tar.gz" Kbuild Makefile BUILD.bazel observer.c indicators.h src/include src/core/statistics.c
+      - name: Compile and validate the matching RootShield module
+        if: always() && !cancelled() && steps.adapter.outcome == 'success'
+        id: ko
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          "$RUNNER_TEMP/kleaf" build //rootshield:monitor 2>&1 | tee "$REPORT/rootshield.log"
+          mod=bazel-bin/rootshield/monitor/rootshield.ko
+          test -s "$mod"
+          export LC_ALL=C
+          readelf -h "$mod" | grep 'Machine:.*AArch64'
+          modinfo "$mod" > "$REPORT/modinfo.txt"
+          [[ "$(modinfo -F version "$mod")" == 2.0 ]]
+          [[ "$(modinfo -F vermagic "$mod" | cut -d' ' -f1)" == "$(cat "$REPORT/release.txt")" ]]
+          readelf -Ws "$mod" > "$REPORT/symbols.txt"
+          if grep -Eq 'UND[[:space:]]+(send_sig|kill_pid|group_send_sig_info|force_sig|do_exit|send_sig_info)$' "$REPORT/symbols.txt"; then
+            echo "::error::Unexpected signal or process termination dependency"; exit 1
+          fi
+          mkdir "$RUNNER_TEMP/module"
+          cp "$mod" "$REPORT"/{Image.sha256,modinfo.txt,release.txt} "$RUNNER_TEMP/module/"
+          cd "$RUNNER_TEMP/module"
+          sha256sum rootshield.ko > SHA256SUMS
+          echo "RootShield 2.0 monitor • $LOG_DEPTH events • no automatic installation" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish RootShield
+        if: always() && !cancelled() && steps.ko.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: RootShield-2.0-ingres-6.12.81-${{ inputs.log_depth }}
+          path: ${{ runner.temp }}/module/
+          if-no-files-found: error
+          overwrite: true
+      - name: Review Ingres images, module dependencies and DTBO
+        id: review
+        if: always() && !cancelled() && steps.vendor.outcome == 'success'
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          python3 - <<'PYREVIEW'
+          from pathlib import Path
+          import os, re, struct, subprocess, shutil, hashlib, csv
+          src = Path(os.environ["RUNNER_TEMP"])/"waipio"
+          out = src.parent/"ingres-review"
+          out.mkdir(exist_ok=True)
+          release = (Path(os.environ["RESULT"])/"release.txt").read_text().strip()
+          def check(ok, msg):
+              if not ok:
+                  raise SystemExit(msg)
+          def read(name):
+              return (src/name).read_text().splitlines()
+          def table(name, rows):
+              with (out/name).open("w", newline="") as f:
+                  csv.writer(f, delimiter="\t").writerows(rows)
+          def norm(s):
+              return s.replace("-","_")
+          files = sorted(src.glob("*.ko"))
+          check(files, "No modules")
+          mods = {}
+          rows = [["file","module","BTF","depends","vermagic"]]
+          for f in files:
+              info = subprocess.check_output(["readelf","-SW","-p",".modinfo",str(f)],text=True,errors="replace")
+              check(f.read_bytes()[:6] == b"\x7fELF\x02\x01" and f.read_bytes()[18:20] == b"\xb7\0", f"Not ARM64: {f}")
+              fields = dict(re.findall(r"^\s*\[\s*[0-9a-fA-F]+\]\s+(name|depends|vermagic)=(.*)$",info,re.M))
+              check(fields["vermagic"].split()[0] == release, f"Bad vermagic: {f}")
+              name = norm(fields["name"])
+              check(name not in mods, f"Duplicate module: {name}")
+              mods[name] = f.name
+              rows.append([f.name,name,int(bool(re.search(r"\s\.BTF\s+PROGBITS",info))),fields.get("depends",""),fields["vermagic"]])
+          table("modules.tsv",rows)
+          missing = [(r[0],d) for r in rows[1:] for d in r[3].split(",") if d and norm(d) not in mods]
+          table("unresolved.tsv",[["module","dependency"]]+missing)
+          names = {f.name for f in files}
+          indexed = {Path(x.split(":")[0]).name for x in read("modules.dep") if x.strip()}
+          (out/"outside-modules.dep.txt").write_text("".join(n+"\n" for n in sorted(names-indexed)))
+          dt = (src/"dtbo.img").read_bytes()
+          magic,total,hs,es,count,offset,page,version = struct.unpack_from(">8I",dt)
+          check(magic==0xd7b7ab1e and hs>=32 and es>=32 and hs<=offset and offset+count*es<=total<=len(dt),"Invalid DTBO table")
+          overlay = (src/"ingres-sm8450-full-overlay.dtbo").read_bytes()
+          check(overlay.startswith(b"\xd0\x0d\xfe\xed") and b"qcom,waipio\0" in overlay and b"Ingres based on Qualcomm Technologies, Inc SM8450\0" in overlay,"Unexpected Ingres overlay")
+          entries = [struct.unpack_from(">II",dt,offset+i*es) for i in range(count)]
+          check(all(pos+size<=total for size,pos in entries) and any(dt[pos:pos+size]==overlay for size,pos in entries),"Overlay not in dtbo.img")
+          summary = [f"### Ingres • {release}", "Experimental files only. ROM compatibility and boot NOT tested. Do not flash.",
+                     f"ARM64 modules: {len(files)} | BTF: {sum(r[2] for r in rows[1:])} | unresolved depends: {len(missing)}",
+                     f"Outside generic modules.dep: {len(names-indexed)} | DTBO entries: {count} | Ingres overlay matched"]
+          issues = []
+          lists = [["list","entry","file"]]
+          for key in ["modules.load","vendor_boot.modules.load","vendor_dlkm.modules.load","system_dlkm.modules.load"]:
+              if not (src/key).exists():
+                  issues.append("Absent: "+key)
+                  continue
+              used = set()
+              for line in read(key):
+                  item = line.split("#")[0].strip()
+                  if not item:
+                      continue
+                  base = re.sub(r"\.(xz|gz|zst)$","",Path(item).name)
+                  found = base if base in names else mods.get(norm(base.removesuffix(".ko")))
+                  lists.append([key,item,found or "UNKNOWN"])
+                  if found:
+                      used.add(found)
+                  else:
+                      issues.append(key+" unmatched: "+item)
+              summary.append(f"- {key}: {len(used)} matched")
+          table("load-lists.tsv",lists)
+          images = [["image","bytes","header","version","page_size"]]
+          for key in ["boot.img","vendor_boot.img","dtb.img","dtbo.img","vendor_dlkm.img","system_dlkm.erofs.img","system_dlkm.ext4.img"]:
+              f = src/key
+              if not f.is_file() or not f.stat().st_size:
+                  issues.append("Absent or empty: "+key)
+                  continue
+              with f.open("rb") as h:
+                  start = h.read(4096)
+              ver = page = "-"
+              if key in ("boot.img","vendor_boot.img"):
+                  vendor = key=="vendor_boot.img"
+                  check(start.startswith(b"VNDRBOOT" if vendor else b"ANDROID!") and len(start)>=48,"Invalid header: "+key)
+                  ver = struct.unpack_from("<I",start,8 if vendor else 40)[0]
+                  page = struct.unpack_from("<I",start,12 if vendor else 36)[0] if vendor or ver<3 else 4096
+              images.append([key,f.stat().st_size,start[:8].hex(),ver,page])
+              shutil.copyfile(f,out/key)
+          table("images.tsv",images)
+          for key in ["modules.dep","modules.load","vendor_boot.modules.load","vendor_dlkm.modules.load","system_dlkm.modules.load","vendor_dlkm.modules.blocklist","system_dlkm.modules.blocklist","vendor_dlkm.modules.unprotectedlist","vendor-bootconfig.img"]:
+              if (src/key).is_file():
+                  shutil.copyfile(src/key,out/key)
+          summary.append(f"Images collected: {len(images)-1}. Review items: {len(issues)}. See images.tsv and warnings.txt.")
+          (out/"warnings.txt").write_text("\n".join(issues)+"\n")
+          (out/"README.md").write_text("\n\n".join(summary)+"\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as f:
+              print("\n\n".join(summary),file=f)
+          with (out/"SHA256SUMS").open("w") as sums:
+              for f in sorted(out.iterdir()):
+                  if f.name != "SHA256SUMS":
+                      with f.open("rb") as stream:
+                          print(hashlib.file_digest(stream,"sha256").hexdigest(),"",f.name,file=sums)
+          check(not missing, "Unresolved module dependencies")
+          if issues:
+              print("::warning::Review missing inputs or module references before ROM integration.")
+          PYREVIEW
+          cd "$RUNNER_TEMP/ingres-review"
+          sha256sum -c SHA256SUMS --quiet
+      - name: Publish Ingres integration review
+        if: always() && !cancelled() && steps.review.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-612-v13-integration-NOT-FLASHABLE
+          path: ${{ runner.temp }}/ingres-review/
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: Save runner diagnostics
+        if: always()
+        run: |
+          mkdir -p "$REPORT"
+          df -h . > "$REPORT/disk-end.txt"
+          echo "Core=${{ steps.core.outcome }} Vendor=${{ steps.vendor.outcome }} Module=${{ steps.ko.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish logs and version information
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-612-v13-diagnostics
+          path: ${{ env.REPORT }}
+          retention-days: 7
+          overwrite: true
