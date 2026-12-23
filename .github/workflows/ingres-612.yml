@@ -139,6 +139,21 @@ jobs:
           cp "$debug" "$device" "$REPORT/"
           git diff -- "$debug" "$device" | tee "$REPORT/neo-kmi.patch"
 
+      - name: Keep the USB media export required by dvb_usb_v2 (fix 3)
+        if: inputs.target == 'waipio'
+        working-directory: ${{ env.PLATFORM }}/common
+        run: |
+          set -euo pipefail
+          list=gki/aarch64/symbols/neo
+          grep -Fxq 'EXPORT_SYMBOL_GPL(__media_device_usb_init);' drivers/media/mc/mc-device.c || {
+            echo "::error::USB media export declaration missing in common"; exit 1;
+          }
+          grep -qx '\[abi_symbol_list\]' "$list"
+          if ! grep -Eq '^[[:space:]]*__media_device_usb_init[[:space:]]*$' "$list"; then
+            printf '\n  __media_device_usb_init\n' >> "$list"
+          fi
+          git diff -- "$list" > "$REPORT/waipio-kmi.patch"
+
       - name: Build ARM64 kernel and verify the actual BTF data
         id: core
         run: |
@@ -189,6 +204,13 @@ jobs:
         run: |
           set -euo pipefail
           cd "$PLATFORM"
+          # Check the real exports before starting the vendor build.
+          for sym in __media_device_usb_init dvb_create_media_graph; do
+            if ! awk -v sym="$sym" '$2 == sym {print; found=1} END {exit !found}' "$RESULT/vmlinux.symvers" >> "$REPORT/dvb-exports.txt"; then
+              echo "::error::Missing $sym in 6.12.81 vmlinux.symvers. Check waipio-kmi.patch and kernel.config."
+              exit 1
+            fi
+          done
           dist="$RUNNER_TEMP/waipio"
           mkdir -p "$dist"
           "$RUNNER_TEMP/kleaf" run //vendor/xiaomi/sm8450:waipio_perf_dist -- --destdir="$dist" 2>&1 | tee "$REPORT/waipio.log"
