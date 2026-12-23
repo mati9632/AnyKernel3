@@ -123,6 +123,22 @@ jobs:
           exec tools/bazel "$cmd" --repo_manifest "$PLATFORM:$REPORT/manifest.xml" --config=stamp --jobs=3 --verbose_failures --//common:neo_debug --btf_debug_info=enable --//build/kernel/kleaf:allow_ddk_unsafe_headers "$@"
           SH
           chmod +x "$RUNNER_TEMP/kleaf"
+      - name: Align the Neo debug profile with the 6.12.81 KMI (fix 2)
+        working-directory: ${{ env.PLATFORM }}/common
+        run: |
+          set -euo pipefail
+          debug=arch/arm64/configs/neo_debug.fragment
+          device=arch/arm64/configs/neo_ingres.fragment
+          grep -qx 'CONFIG_PROVE_LOCKING=y' "$debug" || { echo "::error::Unexpected Neo debug profile"; exit 1; }
+          grep -qx 'CONFIG_MEDIA_DIGITAL_TV_SUPPORT=y' "$device"
+          # Lockdep changes the exported entry points for mutexes and SRCU.
+          sed -i 's/^CONFIG_PROVE_LOCKING=y$/# CONFIG_PROVE_LOCKING is not set/' "$debug"
+          printf '%s\n' '# CONFIG_DEBUG_LOCK_ALLOC is not set' >> "$debug"
+          # The pinned Neo symbol list requires dvb_create_media_graph.
+          printf '\n%s\n%s\n' 'CONFIG_MEDIA_CONTROLLER=y' 'CONFIG_MEDIA_CONTROLLER_DVB=y' >> "$device"
+          cp "$debug" "$device" "$REPORT/"
+          git diff -- "$debug" "$device" | tee "$REPORT/neo-kmi.patch"
+
       - name: Build ARM64 kernel and verify the actual BTF data
         id: core
         run: |
@@ -152,6 +168,21 @@ jobs:
           grep -E '^CONFIG_(KSU|DEBUG_INFO_BTF|DEBUG_INFO_BTF_MODULES|KPROBES|MODVERSIONS|CFI_CLANG|ARM64_4K_PAGES)=' "$REPORT/kernel.config" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "Kernel $(cat "$REPORT/release.txt") • ARM64 • .BTF present" >> "$GITHUB_STEP_SUMMARY"
           (cd "$RESULT"; sha256sum Image) | tee "$REPORT/Image.sha256"
+      - name: Collect KMI diagnostics even if the strict check fails
+        if: always() && !cancelled() && steps.core.outcome == 'failure'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          core=bazel-bin/common/kernel_aarch64
+          if [[ -s "$core/Image" ]]; then
+            bash common/scripts/extract-ikconfig "$core/Image" > "$REPORT/failed-kernel.config"
+          fi
+          for file in "$core/Module.symvers" "$core/vmlinux.symvers"; do
+            if [[ -s "$file" ]]; then
+              awk '$2 ~ /^(dvb_create_media_graph|_+init_srcu_struct|init_srcu_struct|(rt_)?mutex_lock.*)$/ { print $2, $3 }' "$file" > "$REPORT/$(basename "$file").locks.txt"
+            fi
+          done
       - name: Build matched Waipio DT and vendor modules
         id: vendor
         if: inputs.target == 'waipio'
