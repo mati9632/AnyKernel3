@@ -42,7 +42,7 @@ jobs:
           # Only unused SDKs on this disposable Ubuntu runner.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends git git-lfs curl unzip zip rsync python3 libelf-dev libssl-dev libncurses-dev libxml2-utils binutils lz4 zstd cpio file bc flex bison kmod dwarves
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev git git-lfs curl unzip zip rsync python3 libelf-dev libssl-dev libncurses-dev libxml2-utils binutils lz4 zstd cpio file bc flex bison kmod dwarves
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
           export PATH="$RUNNER_TEMP:$PATH"
           git config --global user.name 'Kernel CI'
@@ -211,6 +211,22 @@ jobs:
               exit 1
             fi
           done
+          # FIX 4: DDK lists the generated CIFS decoder as Bazel source inputs.
+          cifs=vendor/xiaomi/sm8450/fs/smb/client
+          base=cifs_spnego_negtokeninit
+          grammar="common/fs/smb/client/$base.asn1"
+          host="$RUNNER_TEMP/cifs-host"
+          mkdir -p "$host/include/linux"
+          cp common/include/linux/asn1{,_ber_bytecode}.h "$host/include/linux/"
+          gcc -O2 -I"$host/include" common/scripts/asn1_compiler.c -o "$host/asn1_compiler"
+          test -s "$grammar"
+          test -s "$cifs/asn1.c"
+          "$host/asn1_compiler" "$grammar" "$cifs/$base.asn1.c" "$cifs/$base.asn1.h"
+          for src in "$cifs/$base.asn1."{c,h}; do
+            test -s "$src"
+            grep -Fq "${base}_decoder" "$src"
+          done
+          sha256sum "$grammar" "$cifs/$base.asn1."{c,h} | tee "$REPORT/cifs-asn1.sha256"
           dist="$RUNNER_TEMP/waipio"
           mkdir -p "$dist"
           "$RUNNER_TEMP/kleaf" run //vendor/xiaomi/sm8450:waipio_perf_dist -- --destdir="$dist" 2>&1 | tee "$REPORT/waipio.log"
