@@ -1,0 +1,137 @@
+name: Ingres v9 - Ingres NFC and EROFS LAB
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Download verified kernel set from run 6
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51253847824
+          name: ingres-6.12.81-waipio-NOT-FLASHABLE
+          path: core
+      - name: Download partition reports from run 6
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51253847824
+          name: Ingres-612-integration-NOT-FLASHABLE
+          path: review
+      - name: Download report
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51325202306
+          name: Ingres-v7-report
+          path: report
+      - name: Download erofs
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51325202306
+          name: Ingres-v7-EROFS-UNSIGNED-NOT-FLASHABLE
+          path: erofs
+      - name: Download v8
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51415321271
+          name: Ingres-v8-early-NOT-FLASHABLE
+          path: eight
+      - name: Verify module plan and rebuild EROFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY9'
+          import struct
+          from pathlib import Path as P
+          def nodes(data):
+           pos=0
+           while pos<len(data):
+            magic,size,start,strings=struct.unpack_from('>4I',data,pos)
+            if magic!=0xd00dfeed or size<40 or size>len(data)-pos:raise ValueError('Bad DT')
+            z=data[pos:pos+size];pos+=size
+            i=start;stack=[]
+            while i+4<=size:
+             t=struct.unpack_from('>I',z,i)[0];i+=4
+             if t==1:
+              j=z.index(0,i);stack.append((z[i:j].decode(),{}));i=(j+4)&~3
+             elif t==2:
+              path='/'.join(x[0] for x in stack);_,p=stack.pop()
+              for c in p.get('compatible',b'').rstrip(b'\0').split(b'\0'):
+               if c:yield (c.decode(),path,p.get('status',b'-').strip(b'\0').decode())
+             elif t==3:
+              n,k=struct.unpack_from('>II',z,i);i+=8
+              stack[-1][1][z[strings+k:z.index(0,strings+k)].decode()]=z[i:i+n];i+=(n+3)&~3
+             elif t==9:break
+             elif t!=4:raise ValueError(t)
+          import csv,hashlib
+          def check(ok,msg):
+              if not ok:raise SystemExit(msg)
+          for path,digest in {'report/tree.sha256': '076d07c4fe567278cd343ab4e2bdf7eb4c3a4e911a08cf603e22f456f95fad07', 'report/payload.sha256': '752b7463ebcddbbad91e12efdea627dbe807781a264a634936a061f1ca57182d', 'eight/early.load': '29a548e4fb310f1805e62a65b13250ace5fb44805912db00207fe5686d166d51', 'eight/late-proposal.load': '5c11835cd8c78d7cd1ed69653afbbad63f0b7acee17a65e53ef78d0bfeb4a96a', 'review/dtb.img': 'b93104fce771d544e81dd6414395cd0a0e44aaf2aa40ca17176d8f42a7d477cb', 'core/waipio/ingres-sm8450-full-overlay.dtbo': 'e9d7a231e858293e8e451525f78708df568c4500c64644e2972850ab7e4050ba', 'review/modules.tsv': 'f1aa0c5ed5c4763434bf30e75b1fffb4f41ffdba02de1c818b4dd35721aad202', 'review/system_dlkm.modules.blocklist': 'cefd26194b3507bdd511781d99ef085a95665341d799ed859c042b9b22eea1cf', 'review/vendor_dlkm.modules.blocklist': '17766f6b1b667d014afcf50ff5a7b8529d203769a7f06f2fcc1308d90fc2242b', 'erofs/vendor_dlkm-UNSIGNED-TEST.img': 'e15d3c97b9aa85343a9b20ade9deab12bec6df1cccd4d0c14f1b3c0ef4096919'}.items():
+              check(hashlib.sha256(P(path).read_bytes()).hexdigest()==digest,path)
+          out=P('result');out.mkdir(exist_ok=True)
+          payload={l.split()[1]:l.split()[0] for l in P('report/payload.sha256').read_text().splitlines()}
+          check(len(payload)==566,'module count')
+          mods=P('core/waipio')
+          for f,h in payload.items():check(hashlib.sha256((mods/f).read_bytes()).hexdigest()==h,f)
+          dt=set(nodes(P('review/dtb.img').read_bytes()))|set(nodes((mods/'ingres-sm8450-full-overlay.dtbo').read_bytes()))
+          a=P('eight/early.load').read_text().splitlines()
+          b=P('eight/late-proposal.load').read_text().splitlines()
+          mapping={'qcom,sn-nci':'nxp-nci.ko','qcom,gpi-dma':'msm_gpi.ko','fpc,fpc1020':'fpc1540.ko','xm,gamekey':'xm_gamekey.ko','qcom,gcc-sm8450':'gcc-sm8450.ko'}
+          with (out/'dt-check.tsv').open('w') as stream:
+              print('compatible\tmodule\tpath\tstatus',file=stream)
+              for code,f in mapping.items():
+                  matches=[row for row in sorted(dt) if row[0]==code and row[2] in ('ok','okay','-')]
+                  check(matches and b'alias=of:N*T*C'+code.encode()+b'\0' in (mods/f).read_bytes(),code)
+                  for c,p,s in matches:print(c,f,p,s,sep='\t',file=stream)
+          check('nxp-nci.ko' not in a+b and 'msm_gpi.ko' in a,'v8 mismatch')
+          b.append('nxp-nci.ko')
+          rows={r['file']:r for r in csv.DictReader(open('review/modules.tsv'),delimiter='\t')}
+          names={r['module']:f for f,r in rows.items()}
+          blocked={l.split()[1].replace('-','_') for k in ['system','vendor'] for l in P('review/'+k+'_dlkm.modules.blocklist').read_text().splitlines() if l.startswith('blocklist ')}
+          done=set()
+          for f in a+b:
+              check(f in payload and f not in done,f)
+              for dep in rows[f]['depends'].split(','):
+                  if dep:check(names[dep.replace('-','_')] in done,f+' needs '+dep)
+              done.add(f)
+          check(not any(rows[f]['module'] in blocked for f in b),'blocked late module')
+          check(len(a)==101 and len(b)==342,'order size')
+          (out/'modules.load').write_text(''.join(f+'\n' for f in b))
+          (out/'early.load').write_text(''.join(f+'\n' for f in a))
+          (out/'summary.txt').write_text('LAB ONLY. Do not flash. 101 early, 342 late. NFC added. zram policy unchanged. No ROM boot test.\n')
+          PY9
+          grep -Fv '  ./lib/modules/modules.load' report/tree.sha256 > unchanged.sha256
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work debian:trixie-slim bash -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends erofs-utils
+            fsck.erofs --extract=tree erofs/vendor_dlkm-UNSIGNED-TEST.img
+            (cd tree && sha256sum -c ../report/tree.sha256 --quiet)
+            cp result/modules.load tree/lib/modules/modules.load
+            mkfs.erofs -T 0 -zzstd,15 -E fragments -C 32768 candidate.img tree
+            fsck.erofs --extract=check candidate.img
+            (cd check/lib/modules && sha256sum -c ../../../report/payload.sha256 --quiet)
+            (cd check && sha256sum -c ../unchanged.sha256 --quiet)
+            sha256sum check/lib/modules/modules.load result/modules.load
+          ' 
+          cmp check/lib/modules/modules.load result/modules.load
+          size=$(stat -c %s candidate.img)
+          echo "EROFS bytes=$size limit=29118464" | tee -a result/summary.txt
+          cat result/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          test "$size" -le 29118464
+          mv candidate.img result/vendor_dlkm-v9-UNSIGNED-TEST.img
+          (cd result && sha256sum *.img > SHA256SUMS)
+      - name: Publish test only
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v9-EROFS-NOT-FLASHABLE
+          path: result/
+          if-no-files-found: error
+          retention-days: 7
