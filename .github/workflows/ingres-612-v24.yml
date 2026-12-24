@@ -1,0 +1,281 @@
+name: Ingres v24 - QEMU 6.12.81 without KernelSU
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    env:
+      RS: "false"
+      REPORT: ${{ github.workspace }}/report
+      RESULT: ${{ github.workspace }}/result
+      PLATFORM: ${{ github.workspace }}/platform
+      TARGET: waipio
+    steps:
+      - name: Prepare temporary hosted runner
+        run: |
+          set -euo pipefail
+          mkdir -p "$REPORT" "$RESULT" "$PLATFORM"
+          echo "Experimental Ingres-lab 6.12.81 build. No ROM ramdisk or installation package." >> "$GITHUB_STEP_SUMMARY"
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          # Only unused SDKs on this disposable Ubuntu runner.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev git git-lfs curl unzip zip rsync python3 libelf-dev libssl-dev libncurses-dev libxml2-utils binutils lz4 zstd cpio file bc flex bison kmod dwarves
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP:$PATH"
+          git config --global user.name 'Kernel CI'
+          git config --global user.email 'kernel-ci@example.invalid'
+          git lfs install
+          df -h . | tee "$REPORT/disk-start.txt"
+          curl -fsSL --retry 4 https://storage.googleapis.com/git-repo-downloads/repo -o "$RUNNER_TEMP/repo"
+          chmod +x "$RUNNER_TEMP/repo"
+      - name: Resolve Android 16 Kleaf tools and pinned Neo sources
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          repo="$RUNNER_TEMP/repo"
+          "$repo" init -q --depth=1 --no-clone-bundle --no-use-superproject -u https://android.googlesource.com/kernel/manifest -b common-android16-6.12
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/ingres.xml <<'XML'
+          <manifest>
+            <remote name="neo" fetch="https://github.com/Ingres-lab/" />
+            <remove-project name="kernel/common" />
+            <remove-project name="kernel/build" />
+            <project name="android_kernel_common" path="common" remote="neo" revision="edeea77c305243b7b2a5dfed7d2c33ad4aae555b" upstream="refs/heads/neo-6.12" clone-depth="1" />
+            <project name="android_build_kernel" path="build/kernel" remote="neo" revision="7cc82bb665d799bcb36a9a06aee8c169af98725d" upstream="refs/heads/neo-6.12" clone-depth="1">
+              <linkfile src="kleaf/bazel.sh" dest="tools/bazel" />
+              <linkfile src="kleaf/bzlmod/bazel.MODULE.bazel" dest="MODULE.bazel" />
+              <linkfile src="kleaf/bzlmod/bazel.WORKSPACE.bzlmod" dest="WORKSPACE.bzlmod" />
+            </project>
+            <project name="kernel_xiaomi_ingres-6.12" path="vendor/xiaomi/sm8450" remote="neo" revision="d4dd5d6f845fc00ac781f8257e8707334d3f6200" upstream="refs/heads/neo-6.12" clone-depth="1" />
+            <project name="kernel_xiaomi_ingres-6.12-modules" path="vendor/xiaomi/sm8450-modules" remote="neo" revision="47ab836280b042100b3148220be57dc195c29d20" upstream="refs/heads/neo-6.12" clone-depth="1" />
+            <project name="kernel_xiaomi_ingres-6.12-devicetrees" path="vendor/xiaomi/sm8450-devicetrees" remote="neo" revision="81b584fa262bbb42d7874506249260b41c8b6b20" upstream="refs/heads/neo-6.12" clone-depth="1" />
+          </manifest>
+          XML
+          cp .repo/local_manifests/ingres.xml "$REPORT/"
+          for attempt in 1 2 3; do
+            if "$repo" sync --no-tags --no-clone-bundle -c -j4 --fail-fast 2>&1 | tee "$REPORT/sync-$attempt.log"; then break; fi
+            if (( attempt == 3 )); then exit 1; fi
+            sleep 15
+          done
+          "$repo" manifest -r -o "$REPORT/manifest.xml"
+          python3 - <<'PY'
+          from xml.etree import ElementTree as ET
+          import subprocess
+          for p in ET.parse('.repo/local_manifests/ingres.xml').findall('project'):
+              actual=subprocess.check_output(['git','-C',p.get('path'),'rev-parse','HEAD'],text=True).strip()
+              if actual != p.get('revision'): raise SystemExit('Revision mismatch: '+p.get('path'))
+          PY
+          test -x tools/bazel
+          test -s MODULE.bazel
+          grep -qx 'VERSION = 6' common/Makefile
+          grep -qx 'PATCHLEVEL = 12' common/Makefile
+          grep -qx 'SUBLEVEL = 81' common/Makefile
+          grep -q 'ingres-sm8450-full-overlay.dtbo' vendor/xiaomi/sm8450-devicetrees/qcom/platform_map.bzl
+          if grep -aq '^version https://git-lfs' common/gki/aarch64/afdo/neo-ingres.afdo; then
+            git -C common lfs pull --include='gki/aarch64/afdo/neo-ingres.afdo'
+          fi
+          test -s common/gki/aarch64/afdo/neo-ingres.afdo
+          cat > "$RUNNER_TEMP/kleaf" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$PLATFORM"
+          cmd=$1
+          shift
+          exec tools/bazel "$cmd" --repo_manifest "$PLATFORM:$REPORT/manifest.xml" --config=stamp --jobs=3 --verbose_failures --//common:neo_debug --btf_debug_info=enable --//build/kernel/kleaf:allow_ddk_unsafe_headers "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/kleaf"
+      - name: Align the Neo debug profile with the 6.12.81 KMI (fix 2)
+        working-directory: ${{ env.PLATFORM }}/common
+        run: |
+          set -euo pipefail
+          debug=arch/arm64/configs/neo_debug.fragment
+          device=arch/arm64/configs/neo_ingres.fragment
+          grep -qx 'CONFIG_PROVE_LOCKING=y' "$debug" || { echo "::error::Unexpected Neo debug profile"; exit 1; }
+          grep -qx 'CONFIG_MEDIA_DIGITAL_TV_SUPPORT=y' "$device"
+          # Lockdep changes the exported entry points for mutexes and SRCU.
+          sed -i 's/^CONFIG_PROVE_LOCKING=y$/# CONFIG_PROVE_LOCKING is not set/' "$debug"
+          printf '%s\n' '# CONFIG_DEBUG_LOCK_ALLOC is not set' >> "$debug"
+          # The pinned Neo symbol list requires dvb_create_media_graph.
+          printf '\n%s\n%s\n' 'CONFIG_MEDIA_CONTROLLER=y' 'CONFIG_MEDIA_CONTROLLER_DVB=y' >> "$device"
+          cp "$debug" "$device" "$REPORT/"
+          git diff -- "$debug" "$device" | tee "$REPORT/neo-kmi.patch"
+
+      - name: Keep the USB media export required by dvb_usb_v2 (fix 3)
+        working-directory: ${{ env.PLATFORM }}/common
+        run: |
+          set -euo pipefail
+          list=gki/aarch64/symbols/neo
+          grep -Fxq 'EXPORT_SYMBOL_GPL(__media_device_usb_init);' drivers/media/mc/mc-device.c || {
+            echo "::error::USB media export declaration missing in common"; exit 1;
+          }
+          grep -qx '\[abi_symbol_list\]' "$list"
+          if ! grep -Eq '^[[:space:]]*__media_device_usb_init[[:space:]]*$' "$list"; then
+            printf '\n  __media_device_usb_init\n' >> "$list"
+          fi
+          git diff -- "$list" > "$REPORT/waipio-kmi.patch"
+
+      - name: Configure built-in ZRAM and ZSMALLOC for Ingres v17
+        working-directory: ${{ env.PLATFORM }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY13' | tee "$REPORT/zram-source.txt"
+          from pathlib import Path as P
+          import re
+          def edit(path, old, new):
+              p=P(path)
+              s=p.read_text()
+              if s.count(old)!=1: raise ValueError(f'Unexpected source: {p} / {old}')
+              p.write_text(s.replace(old,new))
+          d='common/arch/arm64/configs/neo_ingres.fragment'
+          edit(d,'CONFIG_ZRAM_DEF_COMP_LZ4=y','''CONFIG_ZRAM=y
+          CONFIG_ZSMALLOC=y
+          CONFIG_ZRAM_BACKEND_LZ4HC=y
+          CONFIG_ZRAM_DEF_COMP_LZ4=y''')
+          edit('common/modules.bzl','        gki_modules_list += _ARM64_GKI_MODULES_LIST','''        gki_modules_list += _ARM64_GKI_MODULES_LIST
+                  gki_modules_list = [m for m in gki_modules_list if m not in ["drivers/block/zram/zram.ko", "mm/zsmalloc.ko"]]''')
+          v='vendor/xiaomi/sm8450/'
+          # The registry creates external modules for BOTH y and m. Inherit from common instead.
+          for k,x in [('ZRAM','m'),('ZSMALLOC','m'),('ZRAM_BACKEND_ZSTD','n'),('ZRAM_WRITEBACK','n'),('ZRAM_MULTI_COMP','n')]:
+              edit(v+'configs/waipio_perf.bzl',f'    "CONFIG_{k}": "{x}",\n','')
+          edit(v+'kleaf-scripts/modules_unprotected.bzl','''    "waipio_perf": [
+                  # keep sorted
+                  "drivers/block/zram/zram.ko",
+                  "mm/zsmalloc.ko",
+              ],''','''    "waipio_perf": [],''')
+          for f in [P('common/drivers/block/zram/Kconfig'),P('common/drivers/block/zram/Makefile'),P('common/drivers/block/zram/zcomp.c')]:
+              print(f, 'LZ4KD references:',len(re.findall('lz4kd',f.read_text(),re.I)))
+              if 'ZRAM_BACKEND_LZ4HC' not in f.read_text(): raise ValueError(str(f))
+          PY13
+          git -C common diff --check
+          git -C common diff -- arch/arm64/configs/neo_ingres.fragment modules.bzl > "$REPORT/v17-common.patch"
+          git -C vendor/xiaomi/sm8450 diff -- configs/waipio_perf.bzl kleaf-scripts/modules_unprotected.bzl > "$REPORT/v17-vendor.patch"
+          cp common/arch/arm64/configs/neo_ingres.fragment "$REPORT/"
+          cat "$REPORT"/v17-*.patch
+
+      - name: Add stock thermal userspace attribute to pinned Waipio source
+        working-directory: ${{ env.PLATFORM }}/vendor/xiaomi/sm8450
+        run: |
+          set -euo pipefail
+          src=drivers/thermal/qcom/mi_thermal_interface.c
+          test "$(git hash-object "$src")" = 5035c5773c7a4a2ceaf4be3407f4e46864264547
+          echo 'LS0tIGEvZHJpdmVycy90aGVybWFsL3Fjb20vbWlfdGhlcm1hbF9pbnRlcmZhY2UuYworKysgYi9kcml2ZXJzL3RoZXJtYWwvcWNvbS9taV90aGVybWFsX2ludGVyZmFjZS5jCkBAIC0yMjgsNiArMjI4LDMxIEBACiAJfQogfQogCisvKiBFbGl0ZVJvbU5HIHVzZXJzcGFjZSBzdGF0ZS4gVGhlIHBhbmVsIGFuZCBjb29saW5nIHBvbGljeSBhcmUgaW5kZXBlbmRlbnQuICovCitzdGF0aWMgYXRvbWljX3QgdGhlcm1hbF9tYXhfYnJpZ2h0bmVzcyA9IEFUT01JQ19JTklUKDApOworCitzdGF0aWMgc3NpemVfdCB0aGVybWFsX21heF9icmlnaHRuZXNzX3Nob3coc3RydWN0IGRldmljZSAqZGV2LAorCQkJCQkgICBzdHJ1Y3QgZGV2aWNlX2F0dHJpYnV0ZSAqYXR0ciwgY2hhciAqYnVmKQoreworCXJldHVybiBzeXNmc19lbWl0KGJ1ZiwgIiVkXG4iLCBhdG9taWNfcmVhZCgmdGhlcm1hbF9tYXhfYnJpZ2h0bmVzcykpOworfQorCitzdGF0aWMgc3NpemVfdCB0aGVybWFsX21heF9icmlnaHRuZXNzX3N0b3JlKHN0cnVjdCBkZXZpY2UgKmRldiwKKwkJCQkJICAgIHN0cnVjdCBkZXZpY2VfYXR0cmlidXRlICphdHRyLAorCQkJCQkgICAgY29uc3QgY2hhciAqYnVmLCBzaXplX3QgY291bnQpCit7CisJaW50IHZhbHVlLCByZXQ7CisKKwlyZXQgPSBrc3RydG9pbnQoYnVmLCAxMCwgJnZhbHVlKTsKKwlpZiAocmV0KQorCQlyZXR1cm4gcmV0OworCWF0b21pY19zZXQoJnRoZXJtYWxfbWF4X2JyaWdodG5lc3MsIHZhbHVlKTsKKwlyZXR1cm4gY291bnQ7Cit9CisKK3N0YXRpYyBERVZJQ0VfQVRUUih0aGVybWFsX21heF9icmlnaHRuZXNzLCAwNjY0LCB0aGVybWFsX21heF9icmlnaHRuZXNzX3Nob3csCisJCSAgIHRoZXJtYWxfbWF4X2JyaWdodG5lc3Nfc3RvcmUpOworCiBzdGF0aWMgc3NpemVfdCB0aGVybWFsX3RlbXBfc3RhdGVfc2hvdyhzdHJ1Y3QgZGV2aWNlICpkZXYsCiAJCQkJICAgICAgIHN0cnVjdCBkZXZpY2VfYXR0cmlidXRlICphdHRyLCBjaGFyICpidWYpCiB7CkBAIC03NTAsNiArNzc1LDcgQEAKIAogc3RhdGljIHN0cnVjdCBhdHRyaWJ1dGUgKm1pX3RoZXJtYWxfZGV2X2F0dHJfZ3JvdXBbXSA9IHsKIAkmZGV2X2F0dHJfdGVtcF9zdGF0ZS5hdHRyLAorCSZkZXZfYXR0cl90aGVybWFsX21heF9icmlnaHRuZXNzLmF0dHIsCiAJJmRldl9hdHRyX2NwdV9saW1pdHMuYXR0ciwKIAkmZGV2X2F0dHJfc2NvbmZpZy5hdHRyLAogCSZkZXZfYXR0cl9zY3JlZW5fc3RhdGUuYXR0ciwK' | base64 -d > "$REPORT/ingres-v17-thermal.patch"
+          git apply --check "$REPORT/ingres-v17-thermal.patch"
+          git apply "$REPORT/ingres-v17-thermal.patch"
+          git diff --check -- "$src"
+          grep -Fq 'DEVICE_ATTR(thermal_max_brightness, 0664,' "$src"
+          grep -Fq '&dev_attr_thermal_max_brightness.attr,' "$src"
+          grep -Fq '"CONFIG_MI_CHARGER_M81": "y"' configs/waipio_perf.bzl
+          git diff --stat -- "$src"
+      - name: Disable KernelSU for the control build only
+        run: |
+          cd "$PLATFORM/common"
+          printf '\n# CONFIG_KSU is not set\n' >> arch/arm64/configs/neo_ingres.fragment
+          cp arch/arm64/configs/neo_ingres.fragment "$REPORT/"
+      - name: Build ARM64 kernel and verify the actual BTF data
+        id: core
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          "$RUNNER_TEMP/kleaf" build //common:kernel_aarch64 2>&1 | tee "$REPORT/core.log"
+          core=bazel-bin/common/kernel_aarch64
+          test -s "$core/Image"
+          test -s "$core/vmlinux"
+          test -s "$core/vmlinux.symvers"
+          export LC_ALL=C
+          readelf -h "$core/vmlinux" | grep 'Machine:.*AArch64'
+          readelf -SW "$core/vmlinux" > "$REPORT/sections.txt"
+          awk '/[[:space:]]\.BTF[[:space:]]+PROGBITS/ {for(i=1;i<=NF;i++) if($i==".BTF" && $(i+4) ~ /[1-9a-fA-F]/) ok=1} END{exit !ok}' "$REPORT/sections.txt"
+          bash common/scripts/extract-ikconfig "$core/Image" > "$REPORT/kernel.config"
+          grep -Fxq 'CONFIG_ZRAM_DEF_COMP="lz4"' "$REPORT/kernel.config"
+          grep -E '^CONFIG_(ZRAM|ZSMALLOC|DEBUG_INFO_BTF|SWAP)' "$REPORT/kernel.config" | tee "$REPORT/zram-final.txt"
+          for opt in SWAP ZRAM ZSMALLOC ZRAM_BACKEND_LZ4 ZRAM_BACKEND_LZ4HC LZ4HC_COMPRESS ZRAM_BACKEND_LZO ZRAM_BACKEND_ZSTD ZRAM_MULTI_COMP ZRAM_WRITEBACK ZRAM_ANDROID_IOCTL DEBUG_INFO_BTF_MODULES ARM64 MODULES MODVERSIONS BPF BPF_SYSCALL DEBUG_INFO_BTF KPROBES NETFILTER TRACEPOINTS; do
+            grep -qx "CONFIG_$opt=y" "$REPORT/kernel.config" || { echo "::error::Missing CONFIG_$opt"; exit 1; }
+          done
+          python3 - <<'PY'
+          import os,re,pathlib
+          image=pathlib.Path('bazel-bin/common/kernel_aarch64/Image').read_bytes()
+          r=re.search(rb'Linux version (6\.12\.81(?:[-+.][^\s\x00]*)?)\s',image)
+          if not r: raise SystemExit('Unexpected kernel release')
+          pathlib.Path(os.environ['REPORT'],'release.txt').write_text(r[1].decode()+'\n')
+          PY
+          cp "$core/Image" "$core/vmlinux.symvers" "$REPORT/kernel.config" "$REPORT/release.txt" "$RESULT/"
+          grep -E '^CONFIG_(KSU|DEBUG_INFO_BTF|DEBUG_INFO_BTF_MODULES|KPROBES|MODVERSIONS|CFI_CLANG|ARM64_4K_PAGES)=' "$REPORT/kernel.config" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Kernel $(cat "$REPORT/release.txt") • ARM64 • .BTF present" >> "$GITHUB_STEP_SUMMARY"
+          (cd "$RESULT"; sha256sum Image) | tee "$REPORT/Image.sha256"
+      - name: Verify control config and run the same QEMU test
+        run: |
+          set -euo pipefail
+          grep -Fxq '# CONFIG_KSU is not set' "$REPORT/kernel.config"
+          grep -Fxq 'CONFIG_DEBUG_ATOMIC_SLEEP=y' "$REPORT/kernel.config"
+          cp "$RESULT/Image" Image
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
+          mkdir -p root/{proc,dev,sys}
+          cat > init.c <<'C'
+          #include <sys/mount.h>
+          #include <sys/reboot.h>
+          #include <sys/utsname.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <errno.h>
+          int main(void){
+           int dev=mount("devtmpfs","/dev","devtmpfs",0,NULL);
+           int out=open("/dev/ttyAMA0",O_WRONLY|O_NOCTTY);
+           if(out<0) out=1;
+           struct utsname u={0};
+           int ok=uname(&u)==0 && getpid()==1 && !strcmp(u.machine,"aarch64") &&
+             !strncmp(u.release,"6.12.81-",8);
+           dprintf(out,"V24_INIT pid=%ld arch=%s kernel=%s\n",(long)getpid(),u.machine,u.release);
+           int proc=mount("proc","/proc","proc",0,NULL);
+           int sys=mount("sysfs","/sys","sysfs",0,NULL);
+           int config=access("/proc/config.gz",R_OK);
+           int btf=access("/sys/kernel/btf/vmlinux",R_OK);
+           dprintf(out,"V24_CHECK dev=%d proc=%d sys=%d config=%d btf=%d (0=OK)\n",dev,proc,sys,config,btf);
+           if(ok && !dev && !proc && !sys && !config && !btf) dprintf(out,"V24_RESULT=PASS\n");
+           else dprintf(out,"V24_RESULT=FAIL\n");
+           sleep(2);
+           reboot(RB_POWER_OFF);
+           for(;;) pause();
+          }
+          C
+          aarch64-linux-gnu-gcc -static -O2 -Wall -o root/init init.c
+          (cd root && find . -print0 | cpio --null -o -H newc --owner=0:0) | gzip -n > initrd.gz
+          status=0
+          timeout -k 10s 240s qemu-system-aarch64 -machine virt,gic-version=3,accel=tcg -cpu max -smp 2 -m 3072 \
+            -nodefaults -display none -monitor none -serial stdio -nic none -no-reboot \
+            -kernel Image -initrd initrd.gz \
+            -append 'earlycon=pl011,0x9000000 console=ttyAMA0,115200 rdinit=/init loglevel=7 panic=1 nokaslr' \
+            >serial.log 2>&1 || status=$?
+          tail -n 55 serial.log
+          echo "QEMU exit=$status"
+          if grep -nE 'BUG:|WARNING:|Kernel panic|Oops:|V24_RESULT=FAIL' serial.log; then
+            echo '::error::Kernel diagnostic or init failure. Inspect serial.log'
+            exit 1
+          fi
+          test "$status" = 0
+          grep -q 'V24_INIT pid=1 arch=aarch64' serial.log
+          grep -q 'V24_RESULT=PASS' serial.log
+      - name: Save logs even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v24-QEMU-control
+          retention-days: 7
+          path: |
+            serial.log
+            init.c
+            report/kernel.config
+            report/release.txt
+            report/Image.sha256
+            report/core.log
+            report/neo_ingres.fragment
+            report/manifest.xml
