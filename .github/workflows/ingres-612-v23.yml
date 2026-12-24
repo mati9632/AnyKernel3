@@ -1,0 +1,82 @@
+name: Ingres v23 - ARM64 QEMU boot LAB
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Fetch and verify v17 artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/17733915251/zip" -o kernel.zip
+          echo '04d0e17f3b3fa715f536b7d84a01cceb92b42bb4027f77e1e7bda990d2dc52c6  kernel.zip' | sha256sum -c -
+          unzip -p kernel.zip Image > Image
+      - name: Install emulator and cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio
+      - name: Boot in RAM and verify PID 1 and BTF
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(sha256sum Image | cut -d' ' -f1)" = 55030daffb7b8d381410e946c107b7ab5019e1b25006992e80ece4f8e829c0ab
+          mkdir -p root/{proc,dev,sys}
+          cat > init.c <<'C'
+          #include <sys/mount.h>
+          #include <sys/reboot.h>
+          #include <sys/utsname.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <errno.h>
+          int main(void){
+           int dev=mount("devtmpfs","/dev","devtmpfs",0,NULL);
+           int out=open("/dev/ttyAMA0",O_WRONLY|O_NOCTTY);
+           if(out<0) out=1;
+           struct utsname u={0};
+           int ok=uname(&u)==0 && getpid()==1 && !strcmp(u.machine,"aarch64") &&
+             !strcmp(u.release,"6.12.81-android16-6-gedeea77c3052-dirty-4k");
+           dprintf(out,"V23_INIT pid=%ld arch=%s kernel=%s\n",(long)getpid(),u.machine,u.release);
+           int proc=mount("proc","/proc","proc",0,NULL);
+           int sys=mount("sysfs","/sys","sysfs",0,NULL);
+           int config=access("/proc/config.gz",R_OK);
+           int btf=access("/sys/kernel/btf/vmlinux",R_OK);
+           dprintf(out,"V23_CHECK dev=%d proc=%d sys=%d config=%d btf=%d (0=OK)\n",dev,proc,sys,config,btf);
+           if(ok && !dev && !proc && !sys && !config && !btf) dprintf(out,"V23_RESULT=PASS\n");
+           else dprintf(out,"V23_RESULT=FAIL\n");
+           sleep(2);
+           reboot(RB_POWER_OFF);
+           for(;;) pause();
+          }
+          C
+          aarch64-linux-gnu-gcc -static -O2 -Wall -o root/init init.c
+          (cd root && find . -print0 | cpio --null -o -H newc --owner=0:0) | gzip -n > initrd.gz
+          status=0
+          timeout -k 10s 240s qemu-system-aarch64 -machine virt,gic-version=3,accel=tcg -cpu max -smp 2 -m 3072 \
+            -nodefaults -display none -monitor none -serial stdio -nic none -no-reboot \
+            -kernel Image -initrd initrd.gz \
+            -append 'earlycon=pl011,0x9000000 console=ttyAMA0,115200 rdinit=/init loglevel=7 panic=1 nokaslr' \
+            >serial.log 2>&1 || status=$?
+          tail -n 55 serial.log
+          echo "QEMU exit=$status"
+          test "$status" = 0
+          grep -q 'V23_INIT pid=1 arch=aarch64' serial.log
+          grep -q 'V23_RESULT=PASS' serial.log
+          if grep -Eq 'Kernel panic|V23_RESULT=FAIL' serial.log; then exit 1; fi
+      - name: Save serial output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v23-QEMU-log
+          path: |
+            serial.log
+            init.c
+          if-no-files-found: warn
+          retention-days: 7
