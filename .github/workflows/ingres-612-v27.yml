@@ -1,0 +1,809 @@
+name: Ingres v27 - Waipio DT and vendor modules + QEMU LAB
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    env:
+      RS: "false"
+      REPORT: ${{ github.workspace }}/report
+      RESULT: ${{ github.workspace }}/result
+      PLATFORM: ${{ github.workspace }}/platform
+      TARGET: waipio
+    steps:
+      - name: Prepare temporary hosted runner
+        run: |
+          set -euo pipefail
+          mkdir -p "$REPORT" "$RESULT" "$PLATFORM"
+          echo "Experimental Ingres-lab 6.12.81 build. No ROM ramdisk or installation package." >> "$GITHUB_STEP_SUMMARY"
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          # Only unused SDKs on this disposable Ubuntu runner.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev git git-lfs curl unzip zip rsync python3 libelf-dev libssl-dev libncurses-dev libxml2-utils binutils lz4 zstd cpio file bc flex bison kmod dwarves
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP:$PATH"
+          git config --global user.name 'Kernel CI'
+          git config --global user.email 'kernel-ci@example.invalid'
+          git lfs install
+          df -h . | tee "$REPORT/disk-start.txt"
+          curl -fsSL --retry 4 https://storage.googleapis.com/git-repo-downloads/repo -o "$RUNNER_TEMP/repo"
+          chmod +x "$RUNNER_TEMP/repo"
+      - name: Resolve Android 16 Kleaf tools and pinned Neo sources
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          repo="$RUNNER_TEMP/repo"
+          "$repo" init -q --depth=1 --no-clone-bundle --no-use-superproject -u https://android.googlesource.com/kernel/manifest -b common-android16-6.12
+          mkdir -p .repo/local_manifests
+          cat > .repo/local_manifests/ingres.xml <<'XML'
+          <manifest>
+            <remote name="neo" fetch="https://github.com/Ingres-lab/" />
+            <remove-project name="kernel/common" />
+            <remove-project name="kernel/build" />
+            <project name="android_kernel_common" path="common" remote="neo" revision="edeea77c305243b7b2a5dfed7d2c33ad4aae555b" upstream="refs/heads/neo-6.12" clone-depth="1" />
+            <project name="android_build_kernel" path="build/kernel" remote="neo" revision="7cc82bb665d799bcb36a9a06aee8c169af98725d" upstream="refs/heads/neo-6.12" clone-depth="1">
+              <linkfile src="kleaf/bazel.sh" dest="tools/bazel" />
+              <linkfile src="kleaf/bzlmod/bazel.MODULE.bazel" dest="MODULE.bazel" />
+              <linkfile src="kleaf/bzlmod/bazel.WORKSPACE.bzlmod" dest="WORKSPACE.bzlmod" />
+            </project>
+            <project name="kernel_xiaomi_ingres-6.12" path="vendor/xiaomi/sm8450" remote="neo" revision="d4dd5d6f845fc00ac781f8257e8707334d3f6200" upstream="refs/heads/neo-6.12" clone-depth="1" />
+            <project name="kernel_xiaomi_ingres-6.12-modules" path="vendor/xiaomi/sm8450-modules" remote="neo" revision="47ab836280b042100b3148220be57dc195c29d20" upstream="refs/heads/neo-6.12" clone-depth="1" />
+            <project name="kernel_xiaomi_ingres-6.12-devicetrees" path="vendor/xiaomi/sm8450-devicetrees" remote="neo" revision="81b584fa262bbb42d7874506249260b41c8b6b20" upstream="refs/heads/neo-6.12" clone-depth="1" />
+          </manifest>
+          XML
+          cp .repo/local_manifests/ingres.xml "$REPORT/"
+          for attempt in 1 2 3; do
+            if "$repo" sync --no-tags --no-clone-bundle -c -j4 --fail-fast 2>&1 | tee "$REPORT/sync-$attempt.log"; then break; fi
+            if (( attempt == 3 )); then exit 1; fi
+            sleep 15
+          done
+          "$repo" manifest -r -o "$REPORT/manifest.xml"
+          python3 - <<'PY'
+          from xml.etree import ElementTree as ET
+          import subprocess
+          for p in ET.parse('.repo/local_manifests/ingres.xml').findall('project'):
+              actual=subprocess.check_output(['git','-C',p.get('path'),'rev-parse','HEAD'],text=True).strip()
+              if actual != p.get('revision'): raise SystemExit('Revision mismatch: '+p.get('path'))
+          PY
+          test -x tools/bazel
+          test -s MODULE.bazel
+          grep -qx 'VERSION = 6' common/Makefile
+          grep -qx 'PATCHLEVEL = 12' common/Makefile
+          grep -qx 'SUBLEVEL = 81' common/Makefile
+          grep -q 'ingres-sm8450-full-overlay.dtbo' vendor/xiaomi/sm8450-devicetrees/qcom/platform_map.bzl
+          if grep -aq '^version https://git-lfs' common/gki/aarch64/afdo/neo-ingres.afdo; then
+            git -C common lfs pull --include='gki/aarch64/afdo/neo-ingres.afdo'
+          fi
+          test -s common/gki/aarch64/afdo/neo-ingres.afdo
+          cat > "$RUNNER_TEMP/kleaf" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$PLATFORM"
+          cmd=$1
+          shift
+          exec tools/bazel "$cmd" --repo_manifest "$PLATFORM:$REPORT/manifest.xml" --config=stamp --jobs=3 --verbose_failures --//common:neo_debug --btf_debug_info=enable --//build/kernel/kleaf:allow_ddk_unsafe_headers "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/kleaf"
+      - name: Align the Neo debug profile with the 6.12.81 KMI (fix 2)
+        working-directory: ${{ env.PLATFORM }}/common
+        run: |
+          set -euo pipefail
+          debug=arch/arm64/configs/neo_debug.fragment
+          device=arch/arm64/configs/neo_ingres.fragment
+          grep -qx 'CONFIG_PROVE_LOCKING=y' "$debug" || { echo "::error::Unexpected Neo debug profile"; exit 1; }
+          grep -qx 'CONFIG_MEDIA_DIGITAL_TV_SUPPORT=y' "$device"
+          # Lockdep changes the exported entry points for mutexes and SRCU.
+          sed -i 's/^CONFIG_PROVE_LOCKING=y$/# CONFIG_PROVE_LOCKING is not set/' "$debug"
+          printf '%s\n' '# CONFIG_DEBUG_LOCK_ALLOC is not set' >> "$debug"
+          # The pinned Neo symbol list requires dvb_create_media_graph.
+          printf '\n%s\n%s\n' 'CONFIG_MEDIA_CONTROLLER=y' 'CONFIG_MEDIA_CONTROLLER_DVB=y' >> "$device"
+          cp "$debug" "$device" "$REPORT/"
+          git diff -- "$debug" "$device" | tee "$REPORT/neo-kmi.patch"
+
+      - name: Keep the USB media export required by dvb_usb_v2 (fix 3)
+        working-directory: ${{ env.PLATFORM }}/common
+        run: |
+          set -euo pipefail
+          list=gki/aarch64/symbols/neo
+          grep -Fxq 'EXPORT_SYMBOL_GPL(__media_device_usb_init);' drivers/media/mc/mc-device.c || {
+            echo "::error::USB media export declaration missing in common"; exit 1;
+          }
+          grep -qx '\[abi_symbol_list\]' "$list"
+          if ! grep -Eq '^[[:space:]]*__media_device_usb_init[[:space:]]*$' "$list"; then
+            printf '\n  __media_device_usb_init\n' >> "$list"
+          fi
+          git diff -- "$list" > "$REPORT/waipio-kmi.patch"
+
+      - name: Configure built-in ZRAM and ZSMALLOC for Ingres v17
+        working-directory: ${{ env.PLATFORM }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY13' | tee "$REPORT/zram-source.txt"
+          from pathlib import Path as P
+          import re
+          def edit(path, old, new):
+              p=P(path)
+              s=p.read_text()
+              if s.count(old)!=1: raise ValueError(f'Unexpected source: {p} / {old}')
+              p.write_text(s.replace(old,new))
+          d='common/arch/arm64/configs/neo_ingres.fragment'
+          edit(d,'CONFIG_ZRAM_DEF_COMP_LZ4=y','''CONFIG_ZRAM=y
+          CONFIG_ZSMALLOC=y
+          CONFIG_ZRAM_BACKEND_LZ4HC=y
+          CONFIG_ZRAM_DEF_COMP_LZ4=y''')
+          edit('common/modules.bzl','        gki_modules_list += _ARM64_GKI_MODULES_LIST','''        gki_modules_list += _ARM64_GKI_MODULES_LIST
+                  gki_modules_list = [m for m in gki_modules_list if m not in ["drivers/block/zram/zram.ko", "mm/zsmalloc.ko"]]''')
+          v='vendor/xiaomi/sm8450/'
+          # The registry creates external modules for BOTH y and m. Inherit from common instead.
+          for k,x in [('ZRAM','m'),('ZSMALLOC','m'),('ZRAM_BACKEND_ZSTD','n'),('ZRAM_WRITEBACK','n'),('ZRAM_MULTI_COMP','n')]:
+              edit(v+'configs/waipio_perf.bzl',f'    "CONFIG_{k}": "{x}",\n','')
+          edit(v+'kleaf-scripts/modules_unprotected.bzl','''    "waipio_perf": [
+                  # keep sorted
+                  "drivers/block/zram/zram.ko",
+                  "mm/zsmalloc.ko",
+              ],''','''    "waipio_perf": [],''')
+          for f in [P('common/drivers/block/zram/Kconfig'),P('common/drivers/block/zram/Makefile'),P('common/drivers/block/zram/zcomp.c')]:
+              print(f, 'LZ4KD references:',len(re.findall('lz4kd',f.read_text(),re.I)))
+              if 'ZRAM_BACKEND_LZ4HC' not in f.read_text(): raise ValueError(str(f))
+          PY13
+          git -C common diff --check
+          git -C common diff -- arch/arm64/configs/neo_ingres.fragment modules.bzl > "$REPORT/v17-common.patch"
+          git -C vendor/xiaomi/sm8450 diff -- configs/waipio_perf.bzl kleaf-scripts/modules_unprotected.bzl > "$REPORT/v17-vendor.patch"
+          cp common/arch/arm64/configs/neo_ingres.fragment "$REPORT/"
+          cat "$REPORT"/v17-*.patch
+
+      - name: Add stock thermal userspace attribute to pinned Waipio source
+        working-directory: ${{ env.PLATFORM }}/vendor/xiaomi/sm8450
+        run: |
+          set -euo pipefail
+          src=drivers/thermal/qcom/mi_thermal_interface.c
+          test "$(git hash-object "$src")" = 5035c5773c7a4a2ceaf4be3407f4e46864264547
+          echo 'LS0tIGEvZHJpdmVycy90aGVybWFsL3Fjb20vbWlfdGhlcm1hbF9pbnRlcmZhY2UuYworKysgYi9kcml2ZXJzL3RoZXJtYWwvcWNvbS9taV90aGVybWFsX2ludGVyZmFjZS5jCkBAIC0yMjgsNiArMjI4LDMxIEBACiAJfQogfQogCisvKiBFbGl0ZVJvbU5HIHVzZXJzcGFjZSBzdGF0ZS4gVGhlIHBhbmVsIGFuZCBjb29saW5nIHBvbGljeSBhcmUgaW5kZXBlbmRlbnQuICovCitzdGF0aWMgYXRvbWljX3QgdGhlcm1hbF9tYXhfYnJpZ2h0bmVzcyA9IEFUT01JQ19JTklUKDApOworCitzdGF0aWMgc3NpemVfdCB0aGVybWFsX21heF9icmlnaHRuZXNzX3Nob3coc3RydWN0IGRldmljZSAqZGV2LAorCQkJCQkgICBzdHJ1Y3QgZGV2aWNlX2F0dHJpYnV0ZSAqYXR0ciwgY2hhciAqYnVmKQoreworCXJldHVybiBzeXNmc19lbWl0KGJ1ZiwgIiVkXG4iLCBhdG9taWNfcmVhZCgmdGhlcm1hbF9tYXhfYnJpZ2h0bmVzcykpOworfQorCitzdGF0aWMgc3NpemVfdCB0aGVybWFsX21heF9icmlnaHRuZXNzX3N0b3JlKHN0cnVjdCBkZXZpY2UgKmRldiwKKwkJCQkJICAgIHN0cnVjdCBkZXZpY2VfYXR0cmlidXRlICphdHRyLAorCQkJCQkgICAgY29uc3QgY2hhciAqYnVmLCBzaXplX3QgY291bnQpCit7CisJaW50IHZhbHVlLCByZXQ7CisKKwlyZXQgPSBrc3RydG9pbnQoYnVmLCAxMCwgJnZhbHVlKTsKKwlpZiAocmV0KQorCQlyZXR1cm4gcmV0OworCWF0b21pY19zZXQoJnRoZXJtYWxfbWF4X2JyaWdodG5lc3MsIHZhbHVlKTsKKwlyZXR1cm4gY291bnQ7Cit9CisKK3N0YXRpYyBERVZJQ0VfQVRUUih0aGVybWFsX21heF9icmlnaHRuZXNzLCAwNjY0LCB0aGVybWFsX21heF9icmlnaHRuZXNzX3Nob3csCisJCSAgIHRoZXJtYWxfbWF4X2JyaWdodG5lc3Nfc3RvcmUpOworCiBzdGF0aWMgc3NpemVfdCB0aGVybWFsX3RlbXBfc3RhdGVfc2hvdyhzdHJ1Y3QgZGV2aWNlICpkZXYsCiAJCQkJICAgICAgIHN0cnVjdCBkZXZpY2VfYXR0cmlidXRlICphdHRyLCBjaGFyICpidWYpCiB7CkBAIC03NTAsNiArNzc1LDcgQEAKIAogc3RhdGljIHN0cnVjdCBhdHRyaWJ1dGUgKm1pX3RoZXJtYWxfZGV2X2F0dHJfZ3JvdXBbXSA9IHsKIAkmZGV2X2F0dHJfdGVtcF9zdGF0ZS5hdHRyLAorCSZkZXZfYXR0cl90aGVybWFsX21heF9icmlnaHRuZXNzLmF0dHIsCiAJJmRldl9hdHRyX2NwdV9saW1pdHMuYXR0ciwKIAkmZGV2X2F0dHJfc2NvbmZpZy5hdHRyLAogCSZkZXZfYXR0cl9zY3JlZW5fc3RhdGUuYXR0ciwK' | base64 -d > "$REPORT/ingres-v17-thermal.patch"
+          git apply --check "$REPORT/ingres-v17-thermal.patch"
+          git apply "$REPORT/ingres-v17-thermal.patch"
+          git diff --check -- "$src"
+          grep -Fq 'DEVICE_ATTR(thermal_max_brightness, 0664,' "$src"
+          grep -Fq '&dev_attr_thermal_max_brightness.attr,' "$src"
+          grep -Fq '"CONFIG_MI_CHARGER_M81": "y"' configs/waipio_perf.bzl
+          git diff --stat -- "$src"
+      - name: Disable KernelSU for the control build only
+        run: |
+          cd "$PLATFORM/common"
+          printf '\n# CONFIG_KSU is not set\n' >> arch/arm64/configs/neo_ingres.fragment
+          cp arch/arm64/configs/neo_ingres.fragment "$REPORT/"
+      - name: Build ARM64 kernel and verify the actual BTF data
+        id: core
+        run: |
+          set -euo pipefail
+          cd "$PLATFORM"
+          "$RUNNER_TEMP/kleaf" build --output_groups=+modules_staging_archive //common:kernel_aarch64 2>&1 | tee "$REPORT/core.log"
+          core=bazel-bin/common/kernel_aarch64
+          test -s "$core/Image"
+          test -s "$core/vmlinux"
+          test -s "$core/vmlinux.symvers"
+          export LC_ALL=C
+          readelf -h "$core/vmlinux" | grep 'Machine:.*AArch64'
+          readelf -SW "$core/vmlinux" > "$REPORT/sections.txt"
+          awk '/[[:space:]]\.BTF[[:space:]]+PROGBITS/ {for(i=1;i<=NF;i++) if($i==".BTF" && $(i+4) ~ /[1-9a-fA-F]/) ok=1} END{exit !ok}' "$REPORT/sections.txt"
+          bash common/scripts/extract-ikconfig "$core/Image" > "$REPORT/kernel.config"
+          grep -Fxq 'CONFIG_ZRAM_DEF_COMP="lz4"' "$REPORT/kernel.config"
+          grep -E '^CONFIG_(ZRAM|ZSMALLOC|DEBUG_INFO_BTF|SWAP)' "$REPORT/kernel.config" | tee "$REPORT/zram-final.txt"
+          for opt in SWAP ZRAM ZSMALLOC ZRAM_BACKEND_LZ4 ZRAM_BACKEND_LZ4HC LZ4HC_COMPRESS ZRAM_BACKEND_LZO ZRAM_BACKEND_ZSTD ZRAM_MULTI_COMP ZRAM_WRITEBACK ZRAM_ANDROID_IOCTL DEBUG_INFO_BTF_MODULES ARM64 MODULES MODVERSIONS BPF BPF_SYSCALL DEBUG_INFO_BTF KPROBES NETFILTER TRACEPOINTS; do
+            grep -qx "CONFIG_$opt=y" "$REPORT/kernel.config" || { echo "::error::Missing CONFIG_$opt"; exit 1; }
+          done
+          python3 - <<'PY'
+          import os,re,pathlib
+          image=pathlib.Path('bazel-bin/common/kernel_aarch64/Image').read_bytes()
+          r=re.search(rb'Linux version (6\.12\.81(?:[-+.][^\s\x00]*)?)\s',image)
+          if not r: raise SystemExit('Unexpected kernel release')
+          pathlib.Path(os.environ['REPORT'],'release.txt').write_text(r[1].decode()+'\n')
+          PY
+          cp "$core/Image" "$core/vmlinux.symvers" "$REPORT/kernel.config" "$REPORT/release.txt" "$RESULT/"
+          grep -E '^CONFIG_(KSU|DEBUG_INFO_BTF|DEBUG_INFO_BTF_MODULES|KPROBES|MODVERSIONS|CFI_CLANG|ARM64_4K_PAGES)=' "$REPORT/kernel.config" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Kernel $(cat "$REPORT/release.txt") • ARM64 • .BTF present" >> "$GITHUB_STEP_SUMMARY"
+          (cd "$RESULT"; sha256sum Image) | tee "$REPORT/Image.sha256"
+      - name: Test four independent ARM64 guests
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          export LC_ALL=C PATH=/usr/sbin:/sbin:$PATH
+          grep -Fxq '# CONFIG_KSU is not set' "$REPORT/kernel.config"
+          for k in DEBUG_ATOMIC_SLEEP PROC_PAGE_MONITOR ADVISE_SYSCALLS EXT4_FS EROFS_FS EROFS_FS_ZIP BLK_DEV_RAM RD_GZIP ARM64_4K_PAGES ANDROID_BINDER_IPC ANDROID_BINDERFS SECURITY_SELINUX CGROUPS CGROUP_PIDS MEMCG PSI BPF_SYSCALL BLK_DEV_DM DM_CRYPT DM_VERITY FS_ENCRYPTION FS_ENCRYPTION_ALGS MODULE_UNLOAD; do
+            grep -Fxq "CONFIG_$k=y" "$REPORT/kernel.config" || { echo "::error::Missing $k"; exit 1; }
+          done
+          grep -Fxq 'CONFIG_MII=m' "$REPORT/kernel.config"
+          grep -Fxq 'CONFIG_CRYPTO_LIB_ARC4=m' "$REPORT/kernel.config"
+          cp "$RESULT/Image" Image
+          sha256sum -c "$REPORT/Image.sha256"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-arm gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio e2fsprogs erofs-utils util-linux kmod
+          mkdir -p root/{proc,dev,sys,mnt,binderfs,selinux,cg} seeds logs
+          echo ingres-v27 > seeds/probe
+          python3 -c "from pathlib import Path; Path('seeds/data').write_bytes(bytes(i%251 for i in range(4096))*32)"
+          mkfs.ext4 -q -F -b 4096 -O ^has_journal,encrypt -d seeds root/ext4.img 1536
+          mkfs.erofs -T 0 -zlz4 root/erofs.img seeds
+          fsck.erofs root/erofs.img
+          for f in root/*.img; do test "$(stat -c %s "$f")" -le 8388608; done
+          dd if=/dev/zero of=swap.seed bs=1M count=64 status=none
+          chmod 600 swap.seed
+          mkswap -p 4096 swap.seed
+          dd if=swap.seed of=root/swap.header bs=4096 count=1 status=none
+          test "$(tail -c10 root/swap.header)" = SWAPSPACE2
+          python3 - <<'PYMODULE'
+          from pathlib import Path
+          import os,tarfile
+          core=Path(os.environ['PLATFORM'])/'bazel-bin/common/kernel_aarch64'
+          archive=core/'modules_staging_dir.tar.gz'
+          if not archive.is_file():
+              raise SystemExit('Missing staging archive: '+str(archive))
+          with tarfile.open(archive,'r:*') as tar:
+              entries=tar.getmembers()
+              for module in ['libarc4','mii']:
+                  hits=[m for m in entries if m.isfile() and m.name.endswith('/'+module+'.ko')]
+                  if len(hits)!=1: raise SystemExit(f'{module}: expected 1 .ko in staging, found {len(hits)}')
+                  p=Path('root',module+'.ko')
+                  p.write_bytes(tar.extractfile(hits[0]).read())
+                  print(hits[0].name,p.stat().st_size)
+          PYMODULE
+          for m in libarc4 mii; do
+            file="root/$m.ko"
+            readelf -SW "$file" > "$REPORT/$m.sections"
+            grep -E '[[:space:]]\.BTF[[:space:]]+PROGBITS' "$REPORT/$m.sections"
+            test "$(modinfo -F name "$file")" = "$m"
+            test "$(modinfo -F vermagic "$file"|cut -d' ' -f1)" = "$(cat "$REPORT/release.txt")"
+            test -z "$(modinfo -F depends "$file")"
+            sha256sum "$file" >> "$REPORT/modules.sha256"
+          done
+          cat > init.c <<'C27'
+          #define _GNU_SOURCE
+          #include <sys/mount.h>
+          #include <sys/reboot.h>
+          #include <sys/utsname.h>
+          #include <sys/mman.h>
+          #include <sys/swap.h>
+          #include <sys/syscall.h>
+          #include <sys/stat.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <errno.h>
+          #include <stdint.h>
+          #include <stdlib.h>
+          #include <linux/btf.h>
+          #include <linux/fs.h>
+          #include <sys/ioctl.h>
+          #define PAGE 4096
+          #define MIB (1024UL*1024)
+          static int out=1;
+          static const char *phase="init";
+          static _Noreturn void finish(int ok) {
+           if(getpid()!=1)_exit(ok?0:1);
+           dprintf(out,"V27_RESULT=%s\n",ok?"PASS":"FAIL");
+           sleep(1);
+           reboot(RB_POWER_OFF);
+           for (;;) pause();
+          }
+          #define MUST(x) do { errno=0; if(!(x)){int e=errno;dprintf(out,"V27_FAIL phase=%s line=%d check=%s errno=%d %s\n",phase,__LINE__,#x,e,strerror(e));finish(0);} } while(0)
+          static int fdof(const char *p,int mode){
+           int fd=open(p,mode);
+           if(fd<0) dprintf(out,"open %s: %s\n",p,strerror(errno));
+           MUST(fd>=0);
+           return fd;
+          }
+          static void getstr(const char *p,char *b,size_t cap){
+           int f=fdof(p,O_RDONLY);ssize_t n=read(f,b,cap-1);MUST(n>0);b[n]=0;close(f);
+          }
+          static void putstr(const char *p,const char *b){
+           int f=fdof(p,O_WRONLY);ssize_t n=(ssize_t)strlen(b);MUST(write(f,b,n)==n);MUST(!close(f));
+          }
+          static void btf(const char *path){
+           struct btf_header h;
+           int f=fdof(path,O_RDONLY);MUST(read(f,&h,sizeof h)==sizeof h);close(f);
+           MUST(h.magic==BTF_MAGIC && h.version==BTF_VERSION && h.hdr_len>=sizeof h && h.type_len);
+           dprintf(out,"V27_BTF file=%s type_bytes=%u\n",path,h.type_len);
+          }
+          static void module(const char *name){
+           char p[128];phase=name;
+           snprintf(p,sizeof p,"/%s.ko",name);
+           int fd=fdof(p,O_RDONLY);
+           MUST(syscall(SYS_finit_module,fd,"",0)==0);close(fd);
+           snprintf(p,sizeof p,"/sys/module/%s",name);MUST(!access(p,F_OK));
+           snprintf(p,sizeof p,"/sys/kernel/btf/%s",name);btf(p);
+           dprintf(out,"V27_MODULE=%s PASS\n",name);
+          }
+          static void filesystem(const char *type,const char *path,const char *dev,int ro){
+           char buf[65536];phase=type;
+           int src=fdof(path,O_RDONLY),dst=fdof(dev,O_RDWR);
+           uint64_t cap=0;struct stat st;
+           MUST(!ioctl(dst,BLKGETSIZE64,&cap));MUST(!fstat(src,&st) && st.st_size>0 && (uint64_t)st.st_size<=cap);
+           for(;;){
+            ssize_t n=read(src,buf,sizeof buf);MUST(n>=0);if(!n)break;
+            MUST(write(dst,buf,n)==n);
+           }
+           MUST(!fsync(dst));close(dst);close(src);
+           MUST(!mount(dev,"/mnt",type,ro?MS_RDONLY:0,NULL));
+           getstr("/mnt/probe",buf,sizeof buf);MUST(!strcmp(buf,"ingres-v27\n"));
+           if(ro){
+            int input=fdof("/mnt/data",O_RDONLY);
+            for(unsigned j=0;j<32;j++){
+             MUST(read(input,buf,PAGE)==PAGE);
+             for(unsigned k=0;k<PAGE;k++)MUST((unsigned char)buf[k]==(unsigned char)(k%251));
+            }
+            close(input);
+            int f=open("/mnt/readonly",O_CREAT|O_WRONLY,0600);int err=errno;MUST(f<0 && err==EROFS);
+           }else{
+            int f=open("/mnt/saved",O_CREAT|O_EXCL|O_WRONLY,0600);MUST(f>=0);
+            MUST(write(f,"persist",7)==7);MUST(!fsync(f));close(f);
+            MUST(!umount("/mnt"));MUST(!mount(dev,"/mnt",type,MS_RDONLY,NULL));
+            getstr("/mnt/saved",buf,sizeof buf);MUST(!strcmp(buf,"persist"));
+           }
+           MUST(!umount("/mnt"));dprintf(out,"V27_FS=%s PASS\n",type);
+          }
+          static unsigned long swapkb(void){
+           char b[8192];getstr("/proc/self/status",b,sizeof b);char *p=strstr(b,"VmSwap:");
+           unsigned long kb=0;MUST(p && sscanf(p,"VmSwap: %lu",&kb)==1);return kb;
+          }
+          static void pattern(unsigned char *p,size_t page){
+           for(unsigned j=0;j<64;j++) p[j]=(unsigned char)((page*17+j*31)^(page>>8));
+           for(unsigned j=64;j<PAGE;j+=64) memcpy(p+j,p,64);
+          }
+          static void zram(const char *alg){
+           char b[4096],want[32];phase=alg;
+           MUST(!strcmp(alg,"lz4")||!strcmp(alg,"lz4hc")||!strcmp(alg,"zstd"));
+           putstr("/sys/block/zram0/comp_algorithm",alg);
+           getstr("/sys/block/zram0/comp_algorithm",b,sizeof b);
+           snprintf(want,sizeof want,"[%s]",alg);MUST(strstr(b,want)!=NULL);
+           putstr("/sys/block/zram0/disksize","67108864");
+           int src=fdof("/swap.header",O_RDONLY),dev=fdof("/dev/zram0",O_RDWR);
+           MUST(read(src,b,PAGE)==PAGE && !memcmp(b+PAGE-10,"SWAPSPACE2",10));close(src);
+           MUST(write(dev,b,PAGE)==PAGE);MUST(!fsync(dev));close(dev);
+           MUST(!swapon("/dev/zram0",0));
+           getstr("/proc/swaps",b,sizeof b);MUST(strstr(b,"zram0")!=NULL);
+           size_t size=16*MIB;
+           unsigned char *buf=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+           MUST(buf!=MAP_FAILED);
+           for(size_t i=0;i<size/PAGE;i++)pattern(buf+i*PAGE,i);
+           unsigned long before=swapkb(),now=before;
+           for(unsigned i=0;i<5 && now<before+1024;i++){
+            MUST(!madvise(buf,size,MADV_PAGEOUT));usleep(250000);now=swapkb();
+           }
+           dprintf(out,"V27_SWAP codec=%s before_kib=%lu after_kib=%lu\n",alg,before,now);
+           MUST(now>=before+1024);
+           unsigned long orig=0,compressed=0;
+           getstr("/sys/block/zram0/mm_stat",b,sizeof b);
+           MUST(sscanf(b,"%lu %lu",&orig,&compressed)==2);
+           dprintf(out,"V27_ZRAM codec=%s orig=%lu compressed=%lu\n",alg,orig,compressed);
+           MUST(orig>=MIB && compressed>0 && compressed<orig);
+           for(size_t i=0;i<size/PAGE;i++){
+            pattern((unsigned char*)b,i);MUST(!memcmp(buf+i*PAGE,b,PAGE));
+           }
+           MUST(!munmap(buf,size));MUST(!swapoff("/dev/zram0"));
+           dprintf(out,"V27_ROUNDTRIP=%s verified_mib=16 PASS\n",alg);
+          }
+          static void memory_test(void){
+           phase="memory";
+           size_t size=128*MIB,words=size/sizeof(uint64_t);
+           volatile uint64_t *a=mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+           MUST(a!=MAP_FAILED);
+           for(unsigned pass=0;pass<2;pass++){
+            uint64_t salt=pass?UINT64_MAX:0;
+            for(size_t j=0;j<words;j++)a[j]=(j*UINT64_C(0x9e3779b97f4a7c15))^salt;
+            for(size_t j=words;j>0;){
+             j--;
+             if(a[j]!=((j*UINT64_C(0x9e3779b97f4a7c15))^salt))MUST(0);
+            }
+           }
+           MUST(!munmap((void *)a,size));
+           dprintf(out,"V27_MEMORY mib=128 passes=2 PASS\n");
+          }
+          #include <sys/wait.h>
+          #include <linux/android/binder.h>
+          #include <linux/android/binderfs.h>
+          #include <linux/bpf.h>
+          #include <linux/dm-ioctl.h>
+          #include <linux/fscrypt.h>
+
+          static void binder_test(void){
+           MUST(!mount("binder","/binderfs","binder",0,NULL));
+           int ctl=fdof("/binderfs/binder-control",O_RDWR);
+           struct binderfs_device dev={.name="ingres"};
+           MUST(!ioctl(ctl,BINDER_CTL_ADD,&dev));
+           int fd=fdof("/binderfs/ingres",O_RDWR);
+           struct binder_version v={0};
+           MUST(!ioctl(fd,BINDER_VERSION,&v));
+           MUST(v.protocol_version==BINDER_CURRENT_PROTOCOL_VERSION);
+           dprintf(out,"binder protocol=%d\n",v.protocol_version);
+           close(fd);close(ctl);
+          }
+          static void selinux_test(void){
+           MUST(!mount("selinuxfs","/selinux","selinuxfs",0,NULL));
+           char e[32],v[32];getstr("/selinux/enforce",e,sizeof e);
+           getstr("/selinux/policyvers",v,sizeof v);
+           MUST((e[0]=='0'||e[0]=='1') && atoi(v)>0);
+           dprintf(out,"selinux enforce=%c policyvers=%d\n",e[0],atoi(v));
+          }
+          static void cg_test(void){
+           MUST(!mount("none","/cg","cgroup2",0,NULL));
+           char b[512];getstr("/cg/cgroup.controllers",b,sizeof b);
+           dprintf(out,"controllers=%s",b);
+           MUST(strstr(b,"pids") && strstr(b,"memory"));
+           putstr("/cg/cgroup.subtree_control","+pids");
+           MUST(!mkdir("/cg/probe",0755));
+           putstr("/cg/probe/cgroup.procs","0");
+           getstr("/cg/probe/pids.current",b,sizeof b);MUST(atoi(b)==1);
+           dprintf(out,"cgroup PSI available=%d\n",access("/cg/probe/memory.pressure",R_OK)==0);
+           putstr("/cg/cgroup.procs","0");
+           MUST(!rmdir("/cg/probe"));
+          }
+          static void psi_test(void){
+           const char *names[]={"cpu","memory","io"};
+           for(int i=0;i<3;i++){
+            char p[80],b[512];snprintf(p,sizeof p,"/proc/pressure/%s",names[i]);
+            getstr(p,b,sizeof b);dprintf(out,"%s %s",p,b);
+            MUST(strstr(b,"some avg10=") && strstr(b,"total=") && (!i||strstr(b,"full avg10=")));
+           }
+          }
+          static void bpf_test(void){
+           union bpf_attr a={.map_type=BPF_MAP_TYPE_ARRAY,.key_size=4,.value_size=4,.max_entries=1};
+           int fd=syscall(SYS_bpf,BPF_MAP_CREATE,&a,sizeof a);MUST(fd>=0);
+           uint32_t key=0,value=61281;
+           a=(union bpf_attr){.map_fd=fd,.key=(uintptr_t)&key,.value=(uintptr_t)&value};
+           MUST(!syscall(SYS_bpf,BPF_MAP_UPDATE_ELEM,&a,sizeof a));
+           value=0;MUST(!syscall(SYS_bpf,BPF_MAP_LOOKUP_ELEM,&a,sizeof a) && value==61281);
+           close(fd);
+           struct bpf_insn ins[]={{.code=BPF_ALU64|BPF_MOV|BPF_K,.dst_reg=BPF_REG_0,.imm=42},{.code=BPF_JMP|BPF_EXIT}};
+           a=(union bpf_attr){.prog_type=BPF_PROG_TYPE_SOCKET_FILTER,.insn_cnt=2,.insns=(uintptr_t)ins,.license=(uintptr_t)"GPL"};
+           int prog=syscall(SYS_bpf,BPF_PROG_LOAD,&a,sizeof a);MUST(prog>=0);
+           struct bpf_prog_info info={0};
+           a=(union bpf_attr){.info={.bpf_fd=prog,.info_len=sizeof info,.info=(uintptr_t)&info}};
+           MUST(!syscall(SYS_bpf,BPF_OBJ_GET_INFO_BY_FD,&a,sizeof a));
+           MUST(info.type==BPF_PROG_TYPE_SOCKET_FILTER && info.id);
+           dprintf(out,"BPF map readback=%u prog_id=%u\n",value,info.id);
+           close(prog);
+          }
+          static void dm_test(void){
+           int fd=fdof(access("/dev/mapper/control",F_OK)?"/dev/device-mapper":"/dev/mapper/control",O_RDWR);
+           size_t cap=16384;
+           struct dm_ioctl *d=calloc(1,cap);MUST(d);
+           d->version[0]=4;d->data_size=cap;d->data_start=sizeof *d;
+           MUST(!ioctl(fd,DM_LIST_VERSIONS,d));
+           MUST(d->version[0]==4 && !(d->flags&DM_BUFFER_FULL_FLAG) && d->data_size<=cap);
+           unsigned targets=0;
+           for(size_t pos=d->data_start;;){
+            MUST(pos+sizeof(struct dm_target_versions)<d->data_size);
+            struct dm_target_versions *v=(void*)((char*)d+pos);
+            MUST(memchr(v->name,0,d->data_size-pos-sizeof *v));
+            if(!strcmp(v->name,"linear"))targets|=1;
+            if(!strcmp(v->name,"crypt"))targets|=2;
+            if(!strcmp(v->name,"verity"))targets|=4;
+            if(!v->next)break;
+            MUST(v->next>=sizeof *v && v->next%4==0);
+            pos+=v->next;
+           }
+           dprintf(out,"dm version=%u.%u.%u linear/crypt/verity mask=%u\n",d->version[0],d->version[1],d->version[2],targets);
+           MUST(targets==7);free(d);close(fd);
+          }
+          static void crypt_test(void){
+           filesystem("ext4","/ext4.img","/dev/ram0",0);phase="fscrypt";
+           MUST(!mount("/dev/ram0","/mnt","ext4",0,NULL));
+           MUST(!mkdir("/mnt/vault",0700));
+           int dir=fdof("/mnt/vault",O_DIRECTORY|O_RDONLY);
+           struct fscrypt_add_key_arg *k=calloc(1,sizeof *k+64);MUST(k);
+           k->key_spec.type=FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER;k->raw_size=64;
+           int rnd=fdof("/dev/urandom",O_RDONLY);MUST(read(rnd,k->raw,64)==64);close(rnd);
+           MUST(!ioctl(dir,FS_IOC_ADD_ENCRYPTION_KEY,k));
+           struct fscrypt_policy_v2 policy={.version=FSCRYPT_POLICY_V2,.contents_encryption_mode=FSCRYPT_MODE_AES_256_XTS,.filenames_encryption_mode=FSCRYPT_MODE_AES_256_CTS};
+           memcpy(policy.master_key_identifier,k->key_spec.u.identifier,FSCRYPT_KEY_IDENTIFIER_SIZE);
+           MUST(!ioctl(dir,FS_IOC_SET_ENCRYPTION_POLICY,&policy));
+           const char *path="/mnt/vault/data";
+           int fd=open(path,O_WRONLY|O_EXCL|O_CREAT,0600);MUST(fd>=0);
+           MUST(write(fd,"ingres27",8)==8 && !fsync(fd));close(fd);close(dir);
+           MUST(!umount("/mnt"));MUST(!mount("/dev/ram0","/mnt","ext4",0,NULL));
+           dir=fdof("/mnt",O_RDONLY|O_DIRECTORY);
+           memset(k->key_spec.u.identifier,0,FSCRYPT_KEY_IDENTIFIER_SIZE);
+           MUST(!ioctl(dir,FS_IOC_ADD_ENCRYPTION_KEY,k));close(dir);
+           explicit_bzero(k,sizeof *k+64);free(k);
+           fd=fdof(path,O_RDONLY);
+           struct fscrypt_get_policy_ex_arg got={.policy_size=sizeof got.policy};
+           MUST(!ioctl(fd,FS_IOC_GET_ENCRYPTION_POLICY_EX,&got));
+           MUST(got.policy_size==sizeof policy && !memcmp(&got.policy.v2,&policy,sizeof policy));
+           long flags=0;MUST(!ioctl(fd,FS_IOC_GETFLAGS,&flags) && (flags&FS_ENCRYPT_FL));
+           char b[16];MUST(read(fd,b,sizeof b)==8 && !memcmp(b,"ingres27",8));
+           close(fd);MUST(!umount("/mnt"));
+          }
+          static void reload_test(void){
+           for(int i=1;i<=3;i++){
+            module("mii");
+            MUST(!syscall(SYS_delete_module,"mii",O_NONBLOCK));
+            MUST(access("/sys/module/mii",F_OK)<0 && errno==ENOENT);
+            MUST(access("/sys/kernel/btf/mii",F_OK)<0 && errno==ENOENT);
+            dprintf(out,"V27_RELOAD cycle=%d PASS\n",i);
+           }
+          }
+          static void android_tests(void){
+           const struct {const char *name;void (*fn)(void);} tests[]={
+            {"binder",binder_test},{"selinux",selinux_test},{"cgroup2",cg_test},{"psi",psi_test},
+            {"ebpf",bpf_test},{"dm",dm_test},{"fscrypt",crypt_test},{"reload",reload_test}};
+           int ok=1;
+           for(unsigned i=0;i<sizeof tests/sizeof *tests;i++){
+            phase=tests[i].name;pid_t pid=fork();MUST(pid>=0);
+            if(!pid){tests[i].fn();_exit(0);}
+            int s;MUST(waitpid(pid,&s,0)==pid);
+            int pass=WIFEXITED(s)&&WEXITSTATUS(s)==0;
+            dprintf(out,"V27_TEST %s %s status=%d\n",phase,pass?"PASS":"FAIL",s);
+            ok &= pass;
+           }
+           finish(ok);
+          }
+          int main(void){
+           if(getpid()!=1)return 2;
+           int dev=mount("devtmpfs","/dev","devtmpfs",0,NULL);
+           int tty=open("/dev/ttyAMA0",O_WRONLY|O_NOCTTY);if(tty>=0)out=tty;
+           MUST(!dev && sysconf(_SC_PAGESIZE)==PAGE);
+           MUST(!mount("proc","/proc","proc",0,NULL));MUST(!mount("sysfs","/sys","sysfs",0,NULL));
+           char cmd[4096];getstr("/proc/cmdline",cmd,sizeof cmd);
+           char *p=strstr(cmd,"ingres27=");char alg[16];MUST(p && sscanf(p,"ingres27=%15s",alg)==1);
+           struct utsname u;MUST(!uname(&u) && !strcmp(u.machine,"aarch64") && !strncmp(u.release,"6.12.81-",8));
+           dprintf(out,"V27_INIT pid=1 arch=%s kernel=%s codec=%s\n",u.machine,u.release,alg);
+           MUST(!access("/proc/config.gz",R_OK));btf("/sys/kernel/btf/vmlinux");
+           if(!strcmp(alg,"android"))android_tests();
+           module("libarc4");module("mii");
+           filesystem("ext4","/ext4.img","/dev/ram0",0);
+           filesystem("erofs","/erofs.img","/dev/ram1",1);
+           zram(alg);memory_test();finish(1);
+          }
+          C27
+          cat > verify.py <<'VERIFY27'
+          from pathlib import Path as P
+          import re,os
+          logs=P('logs')
+          results=['| Codec | Init | BTF + modules | EXT4 + EROFS | Swap delta KiB | Bytes before / compressed | Readback | RAM | Result |','|---|---|---|---|---:|---|---|---|---|']
+          success=True
+          def mark(v):return 'OK' if v else 'FAIL'
+          for alg in ('lz4','lz4hc','zstd'):
+              log=(logs/(alg+'.log')).read_text(errors='replace')
+              status=(logs/(alg+'.exit')).read_text().strip()
+              init='V27_INIT pid=1 arch=aarch64 kernel=6.12.81-' in log and 'codec='+alg in log
+              btf=all('V27_BTF file=/sys/kernel/btf/'+v+' type_bytes=' in log for v in ('vmlinux','libarc4','mii'))
+              mods=btf and all('V27_MODULE='+v+' PASS' in log for v in ('libarc4','mii'))
+              fs=all('V27_FS='+v+' PASS' in log for v in ('ext4','erofs'))
+              swap=re.search(r'V27_SWAP codec='+alg+r' before_kib=(\d+) after_kib=(\d+)',log)
+              delta=int(swap[2])-int(swap[1]) if swap else 0
+              z=re.search(r'V27_ZRAM codec='+alg+r' orig=(\d+) compressed=(\d+)',log)
+              comp=bool(z and int(z[1])>=1048576 and 0<int(z[2])<int(z[1]))
+              readback='V27_ROUNDTRIP='+alg+' verified_mib=16 PASS' in log
+              memory='V27_MEMORY mib=128 passes=2 PASS' in log
+              bad=re.findall(r'^.*(?:BUG:|WARNING:|Kernel panic|Oops:|V27_FAIL|V27_RESULT=FAIL|Out of memory:|BTF:.*failed|module verification failed).*$' ,log,re.M|re.I)
+              ok=all([status=='0',init,mods,fs,delta>=1024,comp,readback,memory,not bad,log.count('V27_RESULT=PASS')==1,'reboot: Power down' in log])
+              results.append('| '+' | '.join([alg,mark(init),mark(mods),mark(fs),str(delta),z[1]+' / '+z[2] if z else '-',mark(readback),mark(memory),mark(ok)])+' |')
+              if not ok:print('::error::QEMU '+alg+' failed, exit '+status, bad[:4])
+              success &= ok
+          log=(logs/'android.log').read_text(errors='replace')
+          status=(logs/'android.exit').read_text().strip()
+          checks={
+           'ARM64 + BTF':bool(re.search(r'V27_INIT pid=1 arch=aarch64 kernel=6\.12\.81-\S+ codec=android$',log,re.M)) and 'V27_BTF file=/sys/kernel/btf/vmlinux type_bytes=' in log,
+          }
+          for name in 'binder selinux cgroup2 psi ebpf dm fscrypt reload'.split():
+              checks[name]=log.splitlines().count(f'V27_TEST {name} PASS status=0')==1
+          checks['reload'] &= all(log.splitlines().count(f'V27_RELOAD cycle={i} PASS')==1 for i in range(1,4)) and log.count('V27_MODULE=mii PASS')==3 and log.count('V27_BTF file=/sys/kernel/btf/mii type_bytes=')==3
+          bad=re.findall(r'^.*(?:BUG:|WARNING:|Kernel panic|Oops:|V27_FAIL|V27_RESULT=FAIL|V27_TEST \S+ FAIL|Out of memory:|BTF:.*failed|module verification failed).*$' ,log,re.M|re.I)
+          checks['VM exit + kernel log']=status=='0' and not bad and log.count('V27_RESULT=PASS')==1 and 'reboot: Power down' in log
+          results+=['','### Android interfaces in QEMU','', '| Test | Result |','|---|---|']
+          for name,passed in checks.items():
+              results.append(f'| {name} | {mark(passed)} |')
+          if not all(checks.values()):
+              print('::error::QEMU android exit '+status+' failed checks '+str([k for k,v in checks.items() if not v]),bad[:4])
+              success=False
+          results+=['','Guest only. SELinux interface without ROM policy. DM target inventory only. No phone boot test.','']
+          report='\n'.join(results)+'\n'
+          print(report)
+          (logs/'summary.md').write_text(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(report)
+          if not success:raise SystemExit(1)
+          VERIFY27
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror -o root/init init.c
+          (cd root && find . -print0 | cpio --null -o -H newc --owner=0:0) | gzip -n > initrd.gz
+          qemu-system-aarch64 --version > logs/qemu.txt
+          sha256sum Image initrd.gz root/*.img root/*.ko > logs/inputs.sha256
+          for alg in lz4 lz4hc zstd android; do
+            status=0
+            timeout -k 10s 300s qemu-system-aarch64 -machine virt,gic-version=3,accel=tcg -cpu max -smp 2 -m 3072 \
+              -nodefaults -display none -monitor none -serial stdio -nic none -no-reboot \
+              -kernel Image -initrd initrd.gz \
+              -append "earlycon=pl011,0x9000000 console=ttyAMA0,115200 rdinit=/init loglevel=7 panic=1 nokaslr psi=1 ingres27=$alg" \
+              >"logs/$alg.log" 2>&1 || status=$?
+            echo "$status" > "logs/$alg.exit"
+            echo "QEMU $alg exit=$status"
+            tail -n 35 "logs/$alg.log"
+          done
+          python3 verify.py
+      - name: Build Waipio DT and vendor modules and compare phone inventory
+        timeout-minutes: 160
+        run: |
+          set -euo pipefail
+          export PATH=/usr/sbin:/sbin:$PATH
+          sudo apt-get install -y --no-install-recommends device-tree-compiler
+          h="$REPORT/hardware"
+          mkdir -p "$h"
+          cd "$PLATFORM"
+          cp bazel-bin/common/kernel_aarch64/modules_staging_dir.tar.gz "$h/gki.tar.gz"
+          for tag in dt vendor; do
+            target=waipio_perf_dtb_build
+            if [[ "$tag" == vendor ]]; then target=waipio_perf_all_modules; fi
+            rc=0
+            touch "$h/$tag.jsonl"
+            timeout -k 30s 70m "$RUNNER_TEMP/kleaf" build --keep_going --build_event_json_file="$h/$tag.jsonl" "//vendor/xiaomi/sm8450:$target" 2>&1 | tee "$h/$tag.log" || rc=$?
+            echo "$rc" > "$h/$tag.exit"
+            df -h . >> "$h/disk.txt"
+          done
+          cat > "$h/phone.txt" <<'PHONE'
+          adsp_loader_dlkm adsp_sleepmon altmode_glink arm_smmu atmel_mxt_ts audio_pkt_dlkm audio_prm_dlkm audpkt_ion_dlkm aw8697_haptic aw882xx_dlkm
+          bam_dma bcl_pmic5 bcl_soc binder_gki binderinfo block2mtd boot_stats bootinfo bt_fm_slim btpower bwmon
+          c1dcvs_scmi c1dcvs_vendor camcc_diwali camcc_waipio camera cameralog cdsp_loader cdsprm cfg80211 charger_ulog_glink chipreg clk_dummy clk_qcom clk_rpmh cmd_db cnss2 cnss_nl cnss_plat_ipc_qmi_svc cnss_prealloc cnss_utils core_hang_detect coresight coresight_csr coresight_cti coresight_dummy coresight_funnel coresight_hwevent coresight_remote_etm coresight_replicator coresight_stm coresight_tgu coresight_tmc coresight_tpda coresight_tpdm cpq cpu_hotplug cpu_voltage_cooling cqhci crypto_qti_common crypto_qti_hwkm cs35l41_dlkm
+          dcc_v2 dcvs_fp ddr_cdev debug_ext debug_regulator debugcc_diwali debugcc_waipio dispcc_diwali dispcc_waipio dwc3_msm
+          ehset ep_pcie_drv eud extend_reclaim
+          f_fs_ipc_log focaltech_fts fpc1552 frpc_adsprpc fsa4480_i2c fts_touch_spi
+          gcc_diwali gcc_waipio gdsc_regulator gh_arm_drv gh_ctrl gh_dbl gh_irq_lend gh_mem_notifier gh_msgq gh_rm_drv gh_virt_wdt gh_virtio_backend glink_pkt glink_probe goodix_core goodix_health goodix_ta gpi gpio_testing_mode gplaf_scmi gplaf_vendor gpr_dlkm gpu_plaid gpucc_diwali gpucc_waipio gsim guestvm_loader
+          hardwareinfo hdcp_qseecom hdmi_dlkm heap_mem_ext_v01 hung_task_enh hvc_gunyah hwid hwkm hwmon hyp_core_ctl
+          i2c_msm_geni i3c_master_msm_geni icc_bcm_voter icc_debug icc_rpmh icc_test icnss2 iommu_logger ipa_clientsm ipa_fmwk ipam ipanetm ir_spi
+          kryo_arm64_edac leds_aw22xxx leds_qpnp_vibrator_ldo leds_qti_flash llcc_qcom lpass_cdc_dlkm lpass_cdc_rx_macro_dlkm lpass_cdc_tx_macro_dlkm lpass_cdc_va_macro_dlkm lpass_cdc_wsa2_macro_dlkm lpass_cdc_wsa_macro_dlkm lt9611uxc lvstest
+          mac80211 machine_dlkm mbhc_dlkm mdt_loader mem_buf mem_buf_dev mem_hooks mem_offline memlat memory_dump_v2 metis mhi mhi_cntrl_qcom mhi_dev_drv mhi_dev_dtr mhi_dev_net mhi_dev_netdev mhi_dev_uci mi_cnss_statistic mi_freqwdg mi_gamekey mi_memory mi_power mi_schedule mi_thermal_interface microdump_collector migt miicmpfilter millet_binder millet_core millet_hs millet_oem_cgroup millet_pkg millet_sig minet minidump miwill miwill_mode_redudancy msm_cvp msm_dma_iommu_mapping msm_drm msm_eva msm_ext_display msm_geni_se msm_geni_serial msm_kgsl msm_lmh_dcvs msm_memshare msm_mmrm msm_performance msm_qmp msm_rng msm_sharedmem msm_show_epoch msm_show_resume_irq msm_sysstats msm_video mtd mtd_blkdevs mtdblock mtdoops
+          nb7vpq904m nfc_i2c nt36xxx_i2c nt36xxx_spi nvmem_qcom_spmi_sdam nvmem_qfprom ofpart
+          panel_event_notifier pci_edma pci_msm_drv pdr_interface perf_helper perfmgr phy_generic phy_msm_snps_eusb2 phy_msm_snps_hs phy_msm_ssusb_qmp phy_qcom_emu phy_qcom_ufs phy_qcom_ufs_qmp_14nm phy_qcom_ufs_qmp_v3 phy_qcom_ufs_qmp_v4_anarok phy_qcom_ufs_qmp_v4_cape phy_qcom_ufs_qmp_v4_diwali phy_qcom_ufs_qmp_v4_lahaina phy_qcom_ufs_qmp_v4_parrot phy_qcom_ufs_qmp_v4_waipio pinctrl_cape pinctrl_diwali pinctrl_lpi_dlkm pinctrl_msm pinctrl_spmi_gpio pinctrl_spmi_mpp pinctrl_waipio plh_scmi plh_vendor pm8941_pwrkey pmic_glink pmic_pon_log pmu_scmi pmu_vendor policy_engine proxy_consumer pwm_qti_lpg
+          q6_dlkm q6_notifier_dlkm q6_pdr_dlkm qbt_handler qca6490 qce50 qcedev_mod qcom_aoss qcom_cpu_vendor_hooks qcom_cpufreq_hw qcom_cpufreq_hw_debug qcom_cpuss_sleep_stats qcom_dcvs qcom_dload_mode qcom_dma_heaps qcom_edac qcom_esoc qcom_gic_intr_routing qcom_glink qcom_glink_smem qcom_hwspinlock qcom_i2c_pmic qcom_iommu_debug qcom_iommu_util qcom_ipc_lite qcom_ipc_logging qcom_ipcc qcom_llcc_pmu qcom_logbuf_vendor_hooks qcom_lpm qcom_pdc qcom_pil_info qcom_pmu_lib qcom_pon qcom_q6v5 qcom_q6v5_pas qcom_ramdump qcom_reboot_reason qcom_rimps qcom_rpmh qcom_scm qcom_smd qcom_soc_wdt qcom_spmi_adc5 qcom_spmi_pmic qcom_spmi_temp_alarm qcom_sync_file qcom_sysmon qcom_tsens qcom_vadc_common qcom_wdt_core qdss_bridge qfprom_sys qmi_helpers qnoc_diwali qnoc_parrot qnoc_qos qnoc_waipio qpnp_amoled_regulator qpnp_pbs qrtr qrtr_gunyah qrtr_mhi qrtr_smd qsee_ipc_irq_bridge qseecom_mod qti_adc_tm qti_amoled_ecm qti_battery_charger_main_m81 qti_battery_debug qti_cpufreq_cdev qti_devfreq_cdev qti_fixed_regulator qti_qmi_cdev qti_qmi_sensor_v2 qti_regmap_debugfs qti_userspace_cdev
+          radio_i2c_rtc6226_qca rdbg reboot_mode regmap_spmi repeater repeater_i2c_eusb2 rimps_log rmnet_aps rmnet_core rmnet_ctl rmnet_offload rmnet_perf rmnet_perf_tether rmnet_shs rmnet_wlan rndisipam rootshield rpmh_regulator rproc_qcom_common rq_stats rtc_pm8xxx
+          sched_walt sdhci_msm sdpm_clk secure_buffer sensors_ssc sg shared_rail_scmi shared_rail_vendor sla slim_qcom_ngd_ctrl slimbus smcinvoke_mod smem smp2p smp2p_sleepstate snd_event_dlkm snd_usb_audio_qmi soc_sleep_stats socinfo spf_core_dlkm spi_msm_geni spmi_glink_debug spmi_pmic_arb spmi_pmic_arb_debug sps_drv stm_console stm_core stm_ftrace stm_p_basic stm_p_ost stub_dlkm stub_regulator subsystem_sleep_stats swinfo swr_ctrl_dlkm swr_dlkm swr_dmic_dlkm swr_haptics_dlkm synaptics_dsx synx_driver sys_pm_vx sysmon_subsystem_stats
+          thermal_pause tmecom_intf tz_log ucsi_glink ufs_qcom ufshcd_crypto_qti usb_bam usb_f_ccid usb_f_cdev usb_f_diag usb_f_gsi usb_f_qdss videocc_diwali videocc_waipio wcd937x_dlkm wcd937x_slave_dlkm wcd938x_dlkm wcd938x_slave_dlkm wcd9xxx_dlkm wcd_core_dlkm wl2866d wlan_firmware_service wsa883x_dlkm xiaomi_touch xiaomifp
+          PHONE
+          cat > "$h/audit.py" <<'AUDIT'
+          from pathlib import Path as P
+          import csv,os,tarfile,json,re,tempfile,subprocess,urllib.parse,collections
+          h=P(os.environ['REPORT'])/'hardware'
+          platform=P(os.environ['PLATFORM'])
+          pkg=platform/'vendor/xiaomi/sm8450'
+          phone=(h/'phone.txt').read_text().split()
+          assert len(set(phone))==len(phone)==415
+          release=(h.parent/'release.txt').read_text().strip()
+          def table(name,header,rows):
+              with (h/name).open('w',newline='') as f:
+                  w=csv.writer(f,delimiter='\t');w.writerow(header.split());w.writerows(rows)
+          def norm(s):return s.replace('-','_')
+          def run(*a):return subprocess.run(a,capture_output=True,text=True,errors='replace')
+          def outputs(tag):
+              files=set()
+              for line in (h/(tag+'.jsonl')).open():
+                  e=json.loads(line)
+                  for obj in e.get('namedSetOfFiles',{}).get('files',[]):
+                      u=urllib.parse.urlparse(obj.get('uri',''))
+                      if u.scheme=='file':
+                          p=P(urllib.parse.unquote(u.path))
+                          if p.is_file():files.add(p)
+              return sorted(files)
+          issues=[]
+          for tag in ['dt','vendor']:
+              if (h/(tag+'.exit')).read_text().strip()!='0':issues.append(tag+' build failed')
+          cfg=dict(re.findall(r'"(CONFIG_\w+)":\s*"([ymn])"',(pkg/'configs/waipio_perf.bzl').read_text()))
+          core=dict(re.findall(r'^(CONFIG_\w+)=(\w+)',(h.parent/'kernel.config').read_text(),re.M))
+          dt=outputs('dt')
+          actual={}
+          for path in dt:
+              if path.name=='.config' and 'waipio_perf_dtb_build' in str(path):
+                  raw=path.read_text()
+                  (h/'waipio.config').write_text(raw)
+                  actual=dict(re.findall(r'^(CONFIG_\w+)=(\w+)',raw,re.M))
+                  actual.update({k:'n' for k in re.findall(r'^# (CONFIG_\w+) is not set',raw,re.M)})
+                  break
+          keys=sorted(k for k in cfg.keys()|core.keys()|actual.keys() if re.search('UFS|GIC|WAIPIO|RPMH|REGULATOR|GCC_|PDC|INTERCONNECT|SMMU|QCOM_CLK',k))
+          table('config.tsv','option GKI Waipio_profile DT_build',[(k,core.get(k,'-'),cfg.get(k,'-'),actual.get(k,'-')) for k in keys])
+          dt=outputs('dt')
+          over='ingres-sm8450-full-overlay.dtbo'
+          overlays=[p for p in dt if p.name==over]
+          bases=[p for p in dt if re.fullmatch(r'waipiop?(-v2)?\.dtb',p.name)]
+          dtrows=[];matches=[]
+          for i,base in enumerate(bases):
+              for j,o in enumerate(overlays):
+                  dest=h/f'merged-{i}-{j}.dtb'
+                  r=run('fdtoverlay','-i',base,'-o',dest,o)
+                  if r.returncode:
+                      dtrows.append([base.name,'FAILED',r.stderr.strip(),'-']);continue
+                  comp=run('fdtget','-t','s',dest,'/','compatible').stdout.strip()
+                  model=run('fdtget','-t','s',dest,'/','model').stdout.strip()
+                  dtrows.append([base.name,'merged',comp,model])
+                  d=run('dtc','-q','-q','-I','dtb','-O','dts',dest)
+                  if d.returncode:issues.append('dtc failed '+base.name);continue
+                  (h/f'merged-{i}-{j}.dts').write_text(d.stdout)
+                  for n,line in enumerate(d.stdout.splitlines(),1):
+                      if re.search(r'ufs|gcc-waipio|waipio-gcc|rpmh-regulator|interrupt-controller@|arm,gic|qcom,pdc|qcom,waipio|qcom,mtp',line,re.I):
+                          matches.append([base.name,n,line.strip()[:300]])
+                  dest.unlink()
+          table('tree.tsv','base result compatible_or_error model',dtrows)
+          table('nodes.tsv','base line evidence',matches)
+          merged=sum(row[1]=='merged' for row in dtrows)
+          if not merged:issues.append('no merged Ingres overlay')
+          if not matches:issues.append('no DT evidence')
+          mods=[];builtins=set()
+          def examine(p,source,label):
+              def field(key):
+                  r=run('modinfo','-F',key,p)
+                  if r.returncode:raise ValueError((label,key,r.stderr))
+                  return r.stdout.strip()
+              name=norm(field('name'))
+              if not name:raise ValueError(label)
+              dep=[norm(x) for x in field('depends').split(',') if x]
+              vermagic=field('vermagic').split()
+              btf=bool(re.search(r'\s\.BTF\s+PROGBITS',run('readelf','-SW',p).stdout))
+              mods.append((name,source,label,vermagic[0] if vermagic else '?',btf,dep))
+          def builtin(data):
+              builtins.update(norm(P(x).stem) for x in data.splitlines() if x.endswith('.ko'))
+          with tempfile.TemporaryDirectory() as tmp:
+              path=P(tmp)/'item.ko'
+              with tarfile.open(h/'gki.tar.gz','r|gz') as tar:
+                  for m in tar:
+                      if not m.isfile():continue
+                      if m.name.endswith('modules.builtin'):builtin(tar.extractfile(m).read().decode())
+                      if m.name.endswith('.ko'):
+                          path.write_bytes(tar.extractfile(m).read());examine(path,'GKI',m.name)
+          for p in outputs('vendor'):
+              if p.suffix=='.ko':examine(p,'vendor',p.name)
+              elif p.name=='modules.builtin':builtin(p.read_text())
+          index=collections.defaultdict(set)
+          for name,source,*_ in mods:index[name].add(source)
+          def status(n):return '+'.join(sorted(index.get(n,()))) or ('builtin' if n in builtins else 'unresolved')
+          table('modules.tsv','name origin file release BTF depends',[(n,s,f,v,b,','.join(d)) for n,s,f,v,b,d in mods])
+          table('phone.tsv','loaded_5.10 evidence_6.12',[(n,status(n)) for n in phone])
+          deps=sorted(set((n,x,status(x)) for n,s,f,v,b,d in mods for x in d))
+          table('dependencies.tsv','module needs evidence',deps)
+          critical='ufs_qcom phy_qcom_ufs phy_qcom_ufs_qmp_v4_waipio ufshcd_crypto_qti gcc_waipio clk_rpmh rpmh_regulator gdsc_regulator qcom_pdc qcom_gic_intr_routing qnoc_waipio arm_smmu pinctrl_waipio msm_drm msm_kgsl fts_touch_spi qca6490 camera'.split()
+          table('critical.tsv','driver evidence',[(n,status(n)) for n in critical])
+          vendor=sum(m[1]=='vendor' for m in mods)
+          if not vendor:issues.append('no vendor modules')
+          if len(mods)==vendor:issues.append('no GKI modules')
+          wrong=sum(m[3]!=release for m in mods)
+          if wrong:issues.append('module release mismatch')
+          summary=f"""
+          ### Ingres v27 • SM8450
+          - DT overlay merges {merged}/{len(dtrows)}. See tree.tsv and nodes.tsv.
+          - GKI modules {len(mods)-vendor}, vendor modules {vendor}, with BTF {sum(m[4] for m in mods)}, release mismatches {wrong}.
+          - Phone list {len(phone)} names (earlier line count 417). Name matches {sum(n in index for n in phone)}, built-in evidence {sum(status(n)=='builtin' for n in phone)}, unresolved {sum(status(n)=='unresolved' for n in phone)}.
+          - Unresolved dependency edges {sum(x[2]=='unresolved' for x in deps)}. See dependencies.tsv.
+          - Missing name evidence does not establish missing support. No hardware boot or ABI validation.
+
+          | Driver | Evidence |
+          |---|---|
+          """+''.join(f'| {n} | {status(n)} |\n' for n in critical)
+          summary+='\n'+('; '.join(issues) or 'Inventory completed')+'\n'
+          (h/'summary.md').write_text(summary)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:f.write(summary)
+          print(summary)
+          if issues:raise SystemExit(1)
+          AUDIT
+          python3 "$h/audit.py"
+      - name: Save diagnostic files even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v27-Waipio-LAB
+          retention-days: 7
+          path: |
+            logs/
+            init.c
+            verify.py
+            report/kernel.config
+            report/release.txt
+            report/Image.sha256
+            report/modules.sha256
+            report/*.sections
+            report/core.log
+            report/neo_ingres.fragment
+            report/manifest.xml
+            report/hardware/
+            !report/hardware/*.jsonl
+            !report/hardware/gki.tar.gz
