@@ -1,0 +1,345 @@
+name: Ingres v14 - Waipio EROFS and DTBO LAB
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch v13 core
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51449135784
+          name: ingres-v13-6.12.81-waipio-NOT-FLASHABLE
+          path: core
+      - name: Fetch v13 review
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51449135784
+          name: Ingres-612-v13-integration-NOT-FLASHABLE
+          path: review
+      - name: Validate CRC and overlay, regenerate indexes and check EROFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > build.py <<'END14'
+          """Ingres v14 offline packaging, Python 3.11+."""
+          from pathlib import Path as P
+          import struct,ctypes,hashlib,tarfile,csv,sys,re
+          def check(ok,why):
+              if not ok: raise ValueError(why)
+          def sha(data):return hashlib.sha256(data).hexdigest()
+          def get(b,i):return struct.unpack_from('<I',b,i)[0]
+          def align(n):return (n+4095)&~4095
+          def pad(b):return b+bytes(align(len(b))-len(b))
+          def put(b,i,n):struct.pack_into('<I',b,i,n)
+          def save(name,data):
+              p=out/name
+              p.write_bytes(data)
+              check(p.read_bytes()==data,name)
+              return p.read_bytes()
+          lz=ctypes.CDLL('liblz4.so.1')
+          magic=b'\x02\x21L\x18'
+          def compress(data):
+              b=bytearray(magic)
+              for i in range(0,len(data),8<<20):
+                  x=bytes(data[i:i+(8<<20)])
+                  buf=ctypes.create_string_buffer(lz.LZ4_compressBound(len(x)))
+                  n=lz.LZ4_compress_default(x,buf,len(x),len(buf))
+                  check(n>0,'LZ4')
+                  b+=struct.pack('<I',n)+buf.raw[:n]
+              return bytes(b)
+          def unpack(b):
+              check(b.startswith(magic),'LZ4 magic')
+              i=4;data=bytearray();buf=ctypes.create_string_buffer(8<<20)
+              while i<len(b):
+                  n=get(b,i);i+=4
+                  check(0<n<=len(b)-i and len(data)<(160<<20),'LZ4 extent')
+                  r=lz.LZ4_decompress_safe(b[i:i+n],buf,n,len(buf))
+                  check(r>0,'LZ4 data')
+                  data.extend(buf.raw[:r]);i+=n
+              files={};i=0
+              while True:
+                  check(data[i:i+6]==b'070701','cpio header')
+                  s=int(data[i+54:i+62],16);k=int(data[i+94:i+102],16)
+                  name=data[i+110:i+109+k].decode()
+                  i=(i+110+k+3)&~3
+                  if name=='TRAILER!!!':return files
+                  check(name not in files and i+s<=len(data),'cpio extent')
+                  files[name]=bytes(data[i:i+s]);i=(i+s+3)&~3
+          def archive(files):
+              b=bytearray()
+              for ino,(name,data) in enumerate(list(files.items())+[('TRAILER!!!',b'')],1):
+                  directory=data is None
+                  mode=0o40755 if directory else 0o100644
+                  if name=='TRAILER!!!':mode=0
+                  data=data or b''
+                  fields=[ino,mode,0,0,2 if directory else 1,0,len(data),0,0,0,0,len(name)+1,0]
+                  b+=b'070701'+''.join('%08x'%v for v in fields).encode()+name.encode()+b'\0'
+                  b+=bytes(-len(b)%4);b+=data;b+=bytes(-len(b)%4)
+              b+=bytes(-len(b)%512)
+              data=compress(b)
+              check(unpack(data)=={k:(v or b'') for k,v in files.items()},'cpio round trip')
+              return data
+          def parse_vendor(v):
+              check(v[:8]==b'VNDRBOOT' and get(v,8)==4 and get(v,12)==4096 and get(v,2096)==2128,'vendor header')
+              check((get(v,2112),get(v,2116),get(v,2120))==(108,1,108),'fragment count')
+              parts=[];p=4096
+              for off in (24,2100,2112,2124):
+                  n=get(v,off);check(n and p+n<=len(v),'vendor extent')
+                  parts.append(v[p:p+n]);p+=align(n)
+              check(get(parts[2],0)==len(parts[0]) and get(parts[2],4)==0,'fragment size')
+              return parts
+          def parse_boot(b):
+              check(b[:8]==b'ANDROID!' and get(b,40)==4 and get(b,20)==1584,'boot header')
+              off=4096+align(get(b,8));n=get(b,12)
+              check(n>0 and off+n<=len(b),'boot extent')
+              return b[4096:4096+get(b,8)],b[off:off+n]
+          import shutil,zlib
+          out=P('result');out.mkdir(exist_ok=False)
+          for root,digest in [('core','44c7094d12ba3c98161862744e0f06c01c74f9170fdb1efa9d58057725ca1843'),('review','6c9c88d7e0a25121484cfadac8e5a6e0d2095a7971a3f0c0c251e161f9231694')]:
+              manifest=(P(root)/'SHA256SUMS').read_bytes()
+              check(sha(manifest)==digest,root)
+              for line in manifest.decode().splitlines():
+                  h,f=line.split(maxsplit=1)
+                  check(sha((P(root)/f).read_bytes())==h,f)
+          prof=P('core/profiles')
+          early,late,recovery=[(prof/n).read_text().splitlines() for n in ('early.load','modules.load','recovery.load')]
+          check([len(early),len(late),len(recovery)]==[101,342,287] and recovery[:101]==early,'profile')
+          conf=P('core/kernel.config').read_text().splitlines()
+          im=P('core/Image').read_bytes()
+          check(zlib.decompress(im[im.index(b'IKCFG_ST')+8:],31)==P('core/kernel.config').read_bytes(),'Image config')
+          for k in 'ZRAM ZSMALLOC ZRAM_BACKEND_LZ4HC ZRAM_DEF_COMP_LZ4 ZRAM_MULTI_COMP DEBUG_INFO_BTF DEBUG_INFO_BTF_MODULES'.split():
+              check('CONFIG_'+k+'=y' in conf,k)
+          print('Image',sha(im))
+          rows={r['file']:r for r in csv.DictReader(open('review/modules.tsv'),delimiter='\t')}
+          names={r['module']:f for f,r in rows.items()}
+          done=set()
+          for f in early+late:
+              for dep in rows[f]['depends'].split(','):
+                  if dep:check(names[dep.replace('-','_')] in done,'dependency '+f+' '+dep)
+              done.add(f)
+          files={'.':None,'lib':None,'lib/modules':None}
+          prefix='lib/modules/'
+          dtb=P('review/dtb.img').read_bytes()
+          count=0;i=0
+          while i<len(dtb):
+              m,s=struct.unpack_from('>II',dtb,i)
+              check(m==0xd00dfeed and 40<=s<=len(dtb)-i,'DTB extent')
+              i+=s;count+=1
+          check(count==4,'DTB count')
+          def dtprops(z):
+              m,size,i,strings=struct.unpack_from('>4I',z)
+              check(m==0xd00dfeed and size==len(z),'FDT header')
+              stack=[];tree={}
+              while i+4<=size:
+                  t=struct.unpack_from('>I',z,i)[0];i+=4
+                  if t==1:
+                      j=z.index(0,i);stack.append(z[i:j].decode());i=(j+4)&~3
+                      tree['/'.join(stack)]={}
+                  elif t==2:stack.pop()
+                  elif t==3:
+                      n,k=struct.unpack_from('>II',z,i);i+=8
+                      prop=z[strings+k:z.index(0,strings+k)].decode()
+                      tree['/'.join(stack)][prop]=z[i:i+n];i+=(n+3)&~3
+                  elif t==9:return tree
+                  elif t!=4:raise ValueError(t)
+              raise ValueError('truncated FDT')
+          overlay=P('core/waipio/ingres-sm8450-full-overlay.dtbo').read_bytes()
+          check(overlay in P('review/dtbo.img').read_bytes(),'missing overlay')
+          fix=dtprops(overlay)['/__fixups__']
+          check(len(fix)>0,'no external references')
+          for f in sorted(P('core/waipio').glob('waipio*.dtb')):
+              data=f.read_bytes()
+              check(data in dtb,'DTB absent')
+              tree=dtprops(data);symbols=tree['/__symbols__']
+              missing=[k for k in fix if k not in symbols or symbols[k].rstrip(b'\0').decode() not in tree]
+              print(f.name,'references',len(fix),'missing',len(missing),missing[:5])
+              check(not missing,'overlay references')
+          def elfinfo(data):
+              check(data[:6]==b'\x7fELF\x02\x01' and data[18:20]==b'\xb7\x00','ELF')
+              start=struct.unpack_from('<Q',data,40)[0]
+              width,num,strings=struct.unpack_from('<HHH',data,58)
+              sec=[struct.unpack_from('<IIQQQQIIQQ',data,start+j*width) for j in range(num)]
+              def raw(i):
+                  s=sec[i]
+                  return data[s[4]:s[4]+s[5]]
+              def string(x,o):return x[o:x.index(0,o)].decode()
+              labels=raw(strings)
+              ix={string(labels,s[0]):i for i,s in enumerate(sec)}
+              sym=ix['.symtab'];st=raw(sec[sym][6]);exports={}
+              for off,info,vis,idx,value,size in struct.iter_unpack('<IBBHQQ',raw(sym)):
+                  if st.startswith(b'__crc_',off) and 0<idx<num:
+                      exports[string(st,off)[6:]]=get(data,sec[idx][4]+value)
+              wanted={}
+              if '__version_ext_names' in ix:
+                  keys=raw(ix['__version_ext_names']).rstrip(b'\0').split(b'\0')
+                  nums=list(struct.iter_unpack('<I',raw(ix['__version_ext_crcs'])))
+                  check(len(keys)==len(nums),'versions')
+                  wanted={n.decode():v[0] for n,v in zip(keys,nums)}
+              elif '__versions' in ix:
+                  wanted={n.split(b'\0')[0].decode():v for v,n in struct.iter_unpack('<Q56s',raw(ix['__versions']))}
+              return exports,wanted,raw(ix['.modinfo']).split(b'\0')
+          def linesave(name,lines):
+              save(name,(''.join(i+'\n' for i in lines)).encode())
+          cfg='RD_LZ4 SWAP BLK_DEV_DM DM_VERITY DM_DEFAULT_KEY DM_SNAPSHOT DM_USER BLK_INLINE_ENCRYPTION SCSI BLK_DEV_SD SCSI_UFSHCD SCSI_UFSHCD_PLATFORM SCSI_UFS_CRYPTO EXT4_FS EROFS_FS EROFS_FS_ZIP_ZSTD F2FS_FS FS_ENCRYPTION OVERLAY_FS SECURITY_SELINUX MODVERSIONS'.split()
+          for k in cfg:check('CONFIG_'+k+'=y' in conf,k)
+          linesave('mount-config.txt',['CONFIG_'+k+'=y' for k in cfg])
+          for f in ['tmecom-intf.ko','qcom_ice.ko','ufshcd-crypto-qti.ko','phy-qcom-ufs-qmp-v4-waipio.ko','ufs-qcom.ko']:
+              check(f in early,'UFS '+f)
+              print('UFS',early.index(f)+1,f)
+          for f in sorted(P('core/waipio').glob('waipio*.dtb')):
+              cs=[v.get('compatible',b'').split(b'\0') for v in dtprops(f.read_bytes()).values()]
+              check(any(b'qcom,waipio-pinctrl' in x for x in cs) and not any(b'qcom,waipio-vm-pinctrl' in x for x in cs),'pinctrl profile')
+          check(b'qcom,waipio-vm-pinctrl' not in overlay,'VM overlay')
+          print('Pin controller: physical profile on all bases. VM softdep retained and flagged.')
+          kernel={l.split()[1]:int(l.split()[0],16) for l in P('core/vmlinux.symvers').read_text().splitlines()}
+          imports={};exports={};meta={}
+          for f in rows:
+              data=(P('core/waipio')/f).read_bytes()
+              exports[f],imports[f],meta[f]=elfinfo(data)
+              check(imports[f] and b'vermagic=6.12.81-android16-' in data,'versions '+f)
+          def audit(label,order,strict=True):
+              sym=kernel.copy();failures=[];total=0
+              if not strict:
+                  for f in order:sym.update(exports[f])
+              report=['file\timports\tbad']
+              for f in order:
+                  missing=[s for s,v in imports[f].items() if sym.get(s)!=v]
+                  failures.extend((f,s) for s in missing)
+                  total+=len(imports[f])
+                  report.append(f+'\t'+str(len(imports[f]))+'\t'+','.join(missing))
+                  sym.update(exports[f])
+              linesave(label+'.tsv',report)
+              print(label,len(order),total,'unresolved CRC',len(failures),failures[:3])
+              check(not failures,label)
+          audit('all-exports',list(rows),False)
+          audit('boot',early)
+          audit('normal',early+late)
+          audit('recovery',recovery)
+          norm=lambda s:s.removesuffix('.ko').replace('-','_')
+          def deps(f):return [names[norm(n)] for n in rows[f]['depends'].split(',') if n]
+          package=sorted(set(rows)-{'kheaders.ko'})
+          check(len(package)==564 and not {'zram.ko','zsmalloc.ko'} & set(package),'package')
+          for f in package:check(set(deps(f))<=set(package),f)
+          for seq in (early,early+late,recovery):
+              done=set()
+              for f in seq:
+                  check(f in package and f not in done and set(deps(f))<=done,f)
+                  done.add(f)
+          for n in ('early.load','recovery.load','modules.load','modules.blocklist'):
+              save(n,(prof/n).read_bytes())
+          outside=set(P('review/outside-modules.dep.txt').read_text().splitlines())
+          check(len(outside)==77 and outside<=set(package),'outside')
+          linesave('missing-before.txt',sorted(outside))
+          linesave('payload.sha256',[sha((P('core/waipio')/f).read_bytes())+'  '+f for f in package])
+          linesave('zram.txt',[l for l in conf if l.startswith(('CONFIG_ZRAM','CONFIG_ZSMALLOC','CONFIG_SWAP=','CONFIG_DEBUG_INFO_BTF'))]+['Runtime initialization unverified. No swapon or fixed size injected.'])
+          check(P('review/dtbo.img').read_bytes()==P('core/waipio/dtbo.img').read_bytes() and P('review/dtbo.img').stat().st_size<=25165824,'dtbo')
+          save('dtbo-LAB.img',P('review/dtbo.img').read_bytes())
+          check(parse_vendor(P('review/vendor_boot.img').read_bytes())[1]==dtb,'DTB')
+          files[prefix+'modules.load']=(prof/'early.load').read_bytes()
+          for f in recovery:files[prefix+f]=(P('core/waipio')/f).read_bytes()
+          files[prefix+'modules.load.recovery']=(''.join(f+'\n' for f in recovery)).encode()
+          files[prefix+'modules.dep']=(''.join('/lib/modules/'+f+':'+''.join(' /lib/modules/'+x for x in deps(f))+'\n' for f in recovery)).encode()
+          for key in ('alias','softdep'):
+              data=[]
+              for f in recovery:
+                  for item in meta[f]:
+                      if item.startswith(key.encode()+b'='):
+                          val=item.split(b'=',1)[1].decode()
+                          data.append(key+' '+(val+' '+rows[f]['module'] if key=='alias' else rows[f]['module']+' '+val))
+              files[prefix+'modules.'+key]=(''.join(x+'\n' for x in data)).encode()
+              if key=='softdep':linesave('softdep.txt',data)
+          save('modules-only.cpio.lz4',archive(files))
+          print('Validated module-only archive and source checks.')
+          END14
+          cat > verify.py <<'END14'
+          from pathlib import Path as P
+          import sys
+          def check(ok,why):
+              if not ok:raise ValueError(why)
+          d=P(sys.argv[1])
+          expected={line.split()[1] for line in P('result/payload.sha256').read_text().splitlines()}
+          seen={}
+          for line in (d/'modules.dep').read_text().splitlines():
+              f,deps=line.split(':',1)
+              check(f in expected and f not in seen and set(deps.split())<=expected,line)
+              seen[f]=deps.split()
+          check(len(seen)==564 and set(seen)==expected,'incomplete index')
+          outside=set(P('result/missing-before.txt').read_text().splitlines())
+          check(outside<=seen.keys(),'missing external module')
+          for lists in [('early.load','modules.load'),('recovery.load',)]:
+              done=set()
+              for name in lists:
+                  for f in P('result',name).read_text().splitlines():
+                      check(set(seen[f])<=done,'dependency order '+f+' '+str(set(seen[f])-done))
+                      done.add(f)
+              print(lists,len(done),'order OK')
+          print('vendor_dlkm: 564 indexed, 77/77 previously missing entries included')
+          END14
+          cat > pack.sh <<'END14'
+          set -euo pipefail
+          export LC_ALL=C
+          python3 build.py
+          for base in core/waipio/waipio*.dtb; do
+            merged="merged-$(basename "$base")"
+            fdtoverlay -i "$base" -o "$merged" core/waipio/ingres-sm8450-full-overlay.dtbo
+            dtc -q -I dtb -O dts -o "$merged.dts" "$merged"
+            echo "$base applied" >> result/overlay.txt
+          done
+          test "$(wc -l < result/overlay.txt)" -eq 4
+          rel=$(cat core/release.txt)
+          mods="stage/lib/modules/$rel"
+          dest=tree/lib/modules
+          mkdir -p "$mods" "$dest"
+          while read -r hash f; do cp "core/waipio/$f" "$mods/"; done < result/payload.sha256
+          touch "$mods"/{modules.order,modules.builtin,modules.builtin.modinfo}
+          depmod -b "$PWD/stage" "$rel" 2>&1 | tee result/depmod.log
+          python3 verify.py "$mods" | tee result/summary.txt
+          cp "$mods"/*.ko "$mods"/modules.{alias,dep,softdep} "$dest/"
+          cp "$mods/modules.dep" result/
+          cp result/modules.{load,blocklist} "$dest/"
+          chmod 644 "$dest"/*
+          (cd "$dest" && sha256sum -c ../../../result/payload.sha256 --quiet)
+          (cd tree && find . -type f -print0 | sort -z | xargs -0 sha256sum) > result/tree.sha256
+          mkfs.erofs -T 0 -zzstd,15 -E fragments -C 32768 candidate.img tree
+          fsck.erofs --extract=check candidate.img
+          (cd check && sha256sum -c ../result/tree.sha256 --quiet)
+          diff -qr tree check
+          size=$(stat -c %s candidate.img)
+          test "$size" -le 29118464
+          echo "EROFS bytes=$size limit=29118464 remaining=$((29118464-size))" >> result/summary.txt
+          echo 'No boot test. Unsigned LAB only. No ROM ramdisk supplied to CI.' >> result/summary.txt
+          mv candidate.img result/vendor_dlkm-v14-LAB-UNSIGNED.img
+          (cd result && sha256sum * > ../sums && mv ../sums SHA256SUMS && sha256sum -c SHA256SUMS --quiet)
+          END14
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work debian:trixie-slim bash -euo pipefail -c '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends python3 liblz4-1 kmod erofs-utils device-tree-compiler diffutils
+            export PATH=/usr/sbin:/sbin:$PATH
+            bash pack.sh
+          ' 2>&1 | tee build.log
+          cat result/summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish verified LAB outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v14-EROFS-NOT-FLASHABLE
+          path: result/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Publish failure report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v14-diagnostics
+          path: |
+            build.log
+            result/*.log
+            result/*.txt
+            result/*.tsv
+          if-no-files-found: warn
