@@ -1,0 +1,390 @@
+name: Ingres v16 - M81, thermal, DT and module audit LAB
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch prev
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51491348715
+          name: Ingres-v15-EROFS-NOT-FLASHABLE
+          path: prev
+      - name: Fetch core
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51449135784
+          name: ingres-v13-6.12.81-waipio-NOT-FLASHABLE
+          path: core
+      - name: Fetch review
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51449135784
+          name: Ingres-612-v13-integration-NOT-FLASHABLE
+          path: review
+      - name: Fetch base
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51489156553
+          name: Ingres-v14-EROFS-NOT-FLASHABLE
+          path: base
+      - name: Check boot profiles and read back SELinux labels
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir report
+          cat > audit.py <<'END16'
+          from pathlib import Path as P
+          import re,hashlib,csv,collections,struct,sys
+          def check(ok,why):
+           if not ok:raise ValueError(why)
+          def sha(f):return hashlib.sha256(f.read_bytes()).hexdigest()
+          def write(f,rows):P('report',f).write_text(''.join('\t'.join(map(str,row))+'\n' for row in rows))
+          def lines(f):return P(f).read_text().splitlines()
+          for name,h in [('base','22bc5d8057db2a8e5b5f05e0bba677d8e6c33001780e72b0fb8c5e167800c3af'),('core','44c7094d12ba3c98161862744e0f06c01c74f9170fdb1efa9d58057725ca1843'),('review','6c9c88d7e0a25121484cfadac8e5a6e0d2095a7971a3f0c0c251e161f9231694')]:
+           p=P(name,'SHA256SUMS')
+           check(sha(p)==h,name)
+           for line in lines(p):
+            digest,path=line.split(maxsplit=1)
+            check(sha(P(name,path))==digest,path)
+          cfg=lines('core/kernel.config')
+          flags='BLK_DEV_DM DM_VERITY RD_LZ4 EROFS_FS EROFS_FS_XATTR EROFS_FS_SECURITY EROFS_FS_ZIP_ZSTD SECURITY_SELINUX ANDROID_BINDER_IPC ANDROID_BINDERFS FS_ENCRYPTION SCSI_UFSHCD BPF_SYSCALL CGROUP_BPF PSI ZRAM ZSMALLOC DEBUG_INFO_BTF DEBUG_INFO_BTF_MODULES MODVERSIONS'.split()
+          for k in flags:check('CONFIG_'+k+'=y' in cfg,k)
+          write('config.tsv',[(k,'y') for k in flags])
+          early,late,rec=[lines('base/'+n) for n in ('early.load','modules.load','recovery.load')]
+          normal=early+late
+          rows={r['file']:r for r in csv.DictReader(open('review/modules.tsv'),delimiter='\t')}
+          norm=lambda x:x.replace('-','_')
+          byname={norm(r['module']):f for f,r in rows.items()}
+          deps={l.split(':')[0]:l.split(':')[1].split() for l in lines('base/modules.dep')}
+          check(len(deps)==564 and set(deps)==set(rows)-{'kheaders.ko'},'payload')
+          for l in lines('base/payload.sha256'):
+           h,f=l.split();check(sha(P('core/waipio',f))==h,f)
+          for seq in (early,normal,rec):
+           seen=set()
+           for f in seq:
+            check(f not in seen and set(deps[f])<=seen,'order '+f)
+            seen.add(f)
+          blocked={norm(l.split()[1]) for l in lines('base/modules.blocklist') if l.startswith('blocklist ')}
+          def stage(f):return 'early' if f in early else 'late' if f in late else 'outside-normal'
+          def status(f):return 'blocked' if norm(rows[f]['module']) in blocked else 'listed' if f in normal else 'not loaded'
+          focus='ufs-qcom phy-qcom-ufs-qmp-v4-waipio msm_drm msm_kgsl xiaomi_touch fts_touch_spi qti_battery_charger camera xiaomifp qca_cld3_qca6490'.split()
+          summary=[('file','module','stage','normal_order','recovery','BTF','status')]
+          soft=[('from','kind','target','file','normal','recovery')]
+          for f in sorted(deps):
+           data=P('core/waipio',f).read_bytes()
+           if f[:-3] in focus:
+            summary.append((f,rows[f]['module'],stage(f),normal.index(f)+1 if f in normal else '-',f in rec,rows[f]['BTF'],status(f)))
+           for x in re.findall(rb'(?:^|\x00)softdep=([^\x00]+)',data):
+            kind='?'
+            for token in x.decode().split():
+             if token.endswith(':'):kind=token[:-1];continue
+             other=byname.get(norm(token),'-')
+             def state(seq):
+              if f not in seq:return 'inactive'
+              if other=='-':return 'no module match'
+              if other not in seq:return 'outside list'
+              return 'ordered' if (seq.index(other)<seq.index(f))==(kind=='pre') else 'review'
+             soft.append((f,kind,token,other,state(normal),state(rec)))
+          write('critical.tsv',summary);write('softdeps.tsv',soft)
+          print('Critical modules:',len(summary)-1,'Soft dependencies:',len(soft)-1)
+          check(len(summary)==len(focus)+1 and all(r[-1]=='listed' for r in summary[1:]),'critical module')
+          print('CRC reports and profiles tied to v13 and v14. No hardware validation.')
+          before=['eud.ko','eom_driver.ko','phy-generic.ko','phy-msm-ssusb-qmp.ko','phy-msm-snps-hs.ko']
+          new=[f for f in late if f not in before]
+          i=new.index('dwc3-msm.ko')
+          new[i:i]=before
+          check(sorted(new)==sorted(late),'module membership')
+          order=early+new
+          for i,f in enumerate(order):check(set(deps[f])<=set(order[:i]),'hard dependency '+f)
+          for f,kind,token,other,*_ in soft[1:]:
+           if f in order and other in order and kind in ('pre','post'):
+            check((order.index(other)<order.index(f))==(kind=='pre'),'soft dependency '+f)
+          write('move.tsv',[['module','v14_late','v15_late']]+[[f,late.index(f)+1,new.index(f)+1] for f in before+['dwc3-msm.ko']])
+          write('modules.load',[[f] for f in new])
+          def get(b,i):return struct.unpack_from('<I',b,i)[0]
+          def linesave(name,ls):P('report',name).write_text('\n'.join(ls)+'\n')
+          def elfinfo(data):
+              check(data[:6]==b'\x7fELF\x02\x01' and data[18:20]==b'\xb7\x00','ELF')
+              start=struct.unpack_from('<Q',data,40)[0]
+              width,num,strings=struct.unpack_from('<HHH',data,58)
+              sec=[struct.unpack_from('<IIQQQQIIQQ',data,start+j*width) for j in range(num)]
+              def raw(i):
+                  s=sec[i]
+                  return data[s[4]:s[4]+s[5]]
+              def string(x,o):return x[o:x.index(0,o)].decode()
+              labels=raw(strings)
+              ix={string(labels,s[0]):i for i,s in enumerate(sec)}
+              sym=ix['.symtab'];st=raw(sec[sym][6]);exports={}
+              for off,info,vis,idx,value,size in struct.iter_unpack('<IBBHQQ',raw(sym)):
+                  if st.startswith(b'__crc_',off) and 0<idx<num:
+                      exports[string(st,off)[6:]]=get(data,sec[idx][4]+value)
+              wanted={}
+              if '__version_ext_names' in ix:
+                  keys=raw(ix['__version_ext_names']).rstrip(b'\0').split(b'\0')
+                  nums=list(struct.iter_unpack('<I',raw(ix['__version_ext_crcs'])))
+                  check(len(keys)==len(nums),'versions')
+                  wanted={n.decode():v[0] for n,v in zip(keys,nums)}
+              elif '__versions' in ix:
+                  wanted={n.split(b'\0')[0].decode():v for v,n in struct.iter_unpack('<Q56s',raw(ix['__versions']))}
+              return exports,wanted,raw(ix['.modinfo']).split(b'\0')
+          kernel={l.split()[1]:int(l.split()[0],16) for l in P('core/vmlinux.symvers').read_text().splitlines()}
+          imports={};exports={};meta={}
+          for f in rows:
+              data=(P('core/waipio')/f).read_bytes()
+              exports[f],imports[f],meta[f]=elfinfo(data)
+              check(imports[f] and b'vermagic=6.12.81-android16-' in data,'versions '+f)
+          def audit(label,order,strict=True):
+              sym=kernel.copy();failures=[];total=0
+              if not strict:
+                  for f in order:sym.update(exports[f])
+              report=['file\timports\tbad']
+              for f in order:
+                  missing=[s for s,v in imports[f].items() if sym.get(s)!=v]
+                  failures.extend((f,s) for s in missing)
+                  total+=len(imports[f])
+                  report.append(f+'\t'+str(len(imports[f]))+'\t'+','.join(missing))
+                  sym.update(exports[f])
+              linesave(label+'.tsv',report)
+              print(label,len(order),total,'unresolved CRC',len(failures),failures[:3])
+              check(not failures,label)
+          audit('normal-v15',order)
+          audit('recovery-v15',rec)
+          write('critical-v15.tsv',[summary[0]]+[(*r[:3],order.index(r[0])+1,*r[4:]) for r in summary[1:]])
+          write('softdeps-v15.tsv',[soft[0]]+[(f,kind,token,other,'ordered' if f in order and other in order and kind in ('pre','post') else a,b) for f,kind,token,other,a,b in soft[1:]])
+          import subprocess
+          check(sha(P('prev/SHA256SUMS'))=='89ec92bd7be797f2830df6d0e48255a3265c978bdbb76fe64a273f2b8f4d5afe','v15 manifest')
+          for line in lines('prev/SHA256SUMS'):
+           h,f=line.split(maxsplit=1);check(sha(P('prev',f))==h,f)
+          check(new==lines('prev/modules.load'),'v15 order')
+          def attrs(f):
+           syms=subprocess.check_output(['nm',str(f)],text=True)
+           return sorted(set(re.findall(r' (?:dev|class)_attr_(\w+)',syms)))
+          for f in ('qti_battery_charger','mi_thermal_interface'):
+           path=P('core/waipio',f+'.ko')
+           if f.startswith('qti_'):
+            for mark in [b'qti_battery_charger_xiaomi.c',b'qti_battery_charger_core.c',b'add_xiaomi_uevent',b'mi,support-2s-charging',b'qcom,battery-charger']:
+             check(mark in path.read_bytes(),mark)
+           names16=attrs(path)
+           check(len(names16)==(148 if f.startswith('qti_') else 23),f)
+           linesave(f+'.attributes',names16)
+          print('Xiaomi charger sources found in ELF. Static attribute names: charger 148, thermal 23.')
+          # Model the ROM loader. Parallel requests can share providers even when the profile is sorted.
+          patterns=[x.split()[1].replace('-','_') for x in lines('base/modules.blocklist') if x.startswith('blocklist ')]
+          filtered=[f for f in new if not any(re.search(r'(?<!\w)'+re.escape(p)+r'(?!\w)',f) for p in patterns)]
+          check(filtered==new and new[0]=='rfkill.ko' and not deps[new[0]],'blocklist / first module')
+          done=set(early+[new[0]])
+          parallel=set(new[1:])
+          edges=[['consumer','provider','kind','stage']]
+          for f in new:
+           for k in rows[f]['depends'].split(','):
+            if not k:continue
+            provider=byname[norm(k)]
+            check(provider in done|parallel,f+' '+provider)
+            if provider not in deps[f]:
+             shared=sorted(set(imports[f])&set(exports[provider]))
+             print('Index exception:',f,provider,shared)
+             check((f,provider)==('gh_panic_notifier.ko','gh_vcpu_mgr.ko') and provider in early and shared and all(imports[f][k]==exports[provider][k] for k in shared),'unverified index exception')
+            edges.append([f,provider,'hard','same batch' if provider in parallel else 'earlier request'])
+          for f,kind,token,other,*_ in soft[1:]:
+           if f in parallel and kind=='pre':
+            edges.append([f,other if other!='-' else token,'pre','same batch' if other in parallel else 'earlier request' if other in done else 'unresolved by name'])
+          write('parallel.tsv',edges)
+          for kind in ('hard','pre'):
+           print(kind,dict(collections.Counter(e[3] for e in edges if e[2]==kind)))
+          print('Parallel modprobe model: 1 synchronous +',len(parallel),'background requests. Actual completion order unknown.')
+          check('sla.ko' not in deps,'unexpected SLA module')
+          print('Stock SLA absent. No changes to init, power limits, thermal policy or modules.')
+          # modules.dep contains the transitive dependency list. Preserve its order.
+          provider='gh_vcpu_mgr.ko'
+          consumer='gh_panic_notifier.ko'
+          check(set(imports[consumer]) & set(exports[provider])=={'gh_poll_vcpu_run'},'provider symbol')
+          changed=[]
+          for f in deps:
+           if f==consumer or consumer in deps[f]:
+            check(provider not in deps[f] and set(deps[provider])<=set(deps[f]),'unexpected index')
+            deps[f].insert(0 if f==consumer else deps[f].index(consumer)+1,provider)
+            changed.append(f)
+          check(set(changed)=={consumer,'dmesg_dumper.ko'},'changed rows')
+          for f in deps:
+           check(len(deps[f])==len(set(deps[f])) and f not in deps[f],'cycle '+f)
+           for n in rows[f]['depends'].split(','):
+            if n:check(byname[norm(n)] in deps[f],f+' '+n)
+           for n in deps[f]:check(n in deps and set(deps[n])<=set(deps[f]),'transitive '+f+' '+n)
+          for seq in (early,order,rec):
+           seen=set()
+           for f in seq:
+            check(set(deps[f])<=seen,'new order '+f)
+            seen.add(f)
+          linesave('modules.dep',[f+':'+''.join(' '+x for x in ds) for f,ds in deps.items()])
+          print('Index checked:',len(deps),'rows. Updated:',changed)
+          END16
+          cat > dt.py <<'END16'
+          def dtprops(z):
+              m,size,i,strings=struct.unpack_from('>4I',z)
+              check(m==0xd00dfeed and size==len(z),'FDT header')
+              stack=[];tree={}
+              while i+4<=size:
+                  t=struct.unpack_from('>I',z,i)[0];i+=4
+                  if t==1:
+                      j=z.index(0,i);stack.append(z[i:j].decode());i=(j+4)&~3
+                      tree['/'.join(stack)]={}
+                  elif t==2:stack.pop()
+                  elif t==3:
+                      n,k=struct.unpack_from('>II',z,i);i+=8
+                      prop=z[strings+k:z.index(0,strings+k)].decode()
+                      tree['/'.join(stack)][prop]=z[i:i+n];i+=(n+3)&~3
+                  elif t==9:return tree
+                  elif t!=4:raise ValueError(t)
+              raise ValueError('truncated FDT')
+          from pathlib import Path as P
+          import struct,sys
+          def check(ok,why):
+           if not ok:raise ValueError(why)
+          def string(b):return b.rstrip(b'\0').decode(errors='replace')
+          targets={'qcom,battery-charger':'qti_battery_charger','qcom,qti-pmic-glink':'qti_pmic_glink','qcom,tsens-v2':'qcom_tsens','st,spi':'fts_touch_spi','qcom,ufshc':'ufs-qcom','qcom,kgsl-3d0':'msm_kgsl','qcom,sde-kms':'msm_drm','qcom,dsi-display':'msm_drm'}
+          def inspect(f,merged):
+           tree=dtprops(f.read_bytes())
+           def active(p):
+            while p:
+             if string(tree[p].get('status',b'okay')) not in ('ok','okay'):return False
+             p=p.rsplit('/',1)[0]
+            return True
+           for key,mod in targets.items():
+            hits=[p for p,v in tree.items() if key.encode() in v.get('compatible',b'').split(b'\0')]
+            found=key.encode()+b'\0' in P('core/waipio',mod+'.ko').read_bytes()
+            enabled=[p for p in hits if active(p)]
+            yield [f.name,key,mod,str(found),str(len(hits)),str(len(enabled)) if merged else 'raw',','.join(hits)]
+            if merged and not enabled:print('REVIEW no active node',f.name,key)
+            if merged and key=='qcom,battery-charger':
+             for p in enabled:
+              v=tree[p];mit=v.get('qcom,thermal-mitigation',b'')
+              print(f.name,'charger',p,'2S', 'mi,support-2s-charging' in v,'wireless-disabled','qcom,wireless-charging-not-supported' in v,'thermal entries',len(mit)//4)
+           for key in ['thermal-message','xiaomi-touch','thermal-screen']:
+            hits=[p for p in tree if p.rsplit('/',1)[-1]==key and not p.startswith('/__')]
+            yield [f.name,key,'node-name','-',str(len(hits)),str(sum(active(p) for p in hits)) if merged else 'raw',','.join(hits)]
+            if key=='thermal-message':
+             for p in hits:print(f.name,p,'board-sensor',string(tree[p].get('board-sensor',b'ABSENT')))
+          if __name__=='__main__':
+           merged='--merged' in sys.argv
+           files=sorted(P('merged').glob('*.dtb')) if merged else sorted(P('core/waipio').glob('waipio*.dtb'))+[P('core/waipio/ingres-sm8450-full-overlay.dtbo')]
+           check(len(files)==(4 if merged else 5),'DT count')
+           with P('report','merged.tsv' if merged else 'raw.tsv').open('w') as stream:
+            print('input\tkey\tmodule\tstring_in_ko\tnodes\tactive\tpaths',file=stream)
+            for f in files:
+             for row in inspect(f,merged):print(*row,sep='\t',file=stream)
+          END16
+          cat > labels.py <<'END16'
+          from pathlib import Path as P
+          import sys,collections
+          def inspect(path):
+           d=P(path).read_bytes()
+           def u(i,n=4):return int.from_bytes(d[i:i+n],'little')
+           if u(1024)!=0xe0f5e1e2 or u(1036,1)!=12: raise ValueError('expected 4K EROFS')
+           def inode(n):
+            o=u(1064)*4096+n*32
+            fmt=u(o,2);sz=64 if fmt&1 else 32
+            x=u(o+2,2)
+            return (fmt>>1)&7,u(o+8,8 if sz==64 else 4),u(o+16)*4096,o+sz+(8+x*4 if x else 0)
+           def directory(n):
+            layout,size,start,inline=inode(n)
+            assert layout in [0,2]
+            names={}
+            for j in range(0,size,4096):
+             off=inline if size-j<4096 and layout==2 else start+j
+             end=min(4096,size-j)
+             k=u(off+8,2)
+             for a in range(0,k,12):
+              t=off+a
+              name=d[off+u(t+8,2):off+(u(t+20,2) if a+12<k else end)].split(b'\0')[0].decode()
+              names[name]=u(t,8)
+            return names
+           def label(n):
+            o=u(1064)*4096+n*32
+            x=u(o+2,2)
+            if not x:return '-'
+            base=o+(64 if u(o,2)&1 else 32)
+            end=base+8+4*x
+            j=base+12
+            offsets=[]
+            for k in range(u(base+4,1)):
+             offsets.append(u(1068)*4096+4*u(j));j+=4
+            while j+4<=end:
+             offsets.append(j);j+=(4+u(j,1)+u(j+2,2)+3)&~3
+            for a in offsets:
+             k=a+4+u(a,1)
+             if u(a+1,1)==6 and d[a+4:k]==b'selinux':
+              return d[k:k+u(a+2,2)].rstrip(b'\0').decode()
+            return '-'
+           root=u(1038,2);lib=directory(root)['lib'];mods=directory(lib)['modules']
+           paths={'/':root,'/lib':lib,'/lib/modules':mods}
+           paths.update({'/lib/modules/'+k:v for k,v in directory(mods).items() if k not in ('.','..')})
+           return {k:label(n) for k,n in paths.items()}
+          if __name__=='__main__':
+           labels=inspect(sys.argv[1])
+           print(sys.argv[1],len(labels),collections.Counter(labels.values()))
+           P(sys.argv[2]).write_text('path\tlabel\n'+''.join(k+'\t'+v+'\n' for k,v in labels.items()))
+           if len(sys.argv)>3 and (set(labels.values())!={sys.argv[3]} or len(labels)!=572):raise SystemExit('Label or count mismatch')
+          END16
+          cat > pack.sh <<'END16'
+          set -euo pipefail
+          export PATH=/usr/sbin:/sbin:$PATH LC_ALL=C
+          old=prev/vendor_dlkm-v15-LAB-UNSIGNED.img
+          python3 labels.py "$old" report/v15-labels.tsv u:object_r:vendor_file:s0
+          fsck.erofs --extract=tree "$old"
+          (cd tree && sha256sum -c ../prev/tree.sha256 --quiet)
+          cmp base/modules.dep tree/lib/modules/modules.dep
+          cmp prev/modules.load tree/lib/modules/modules.load
+          cmp base/modules.blocklist tree/lib/modules/modules.blocklist
+          cp report/modules.dep tree/lib/modules/modules.dep
+          mkdir merged
+          for base in core/waipio/waipio*.dtb; do
+           fdtoverlay -i "$base" -o "merged/$(basename "$base")" core/waipio/ingres-sm8450-full-overlay.dtbo
+          done
+          python3 dt.py --merged | tee report/thermal-dt.txt
+          printf '%s\n' '/.* u:object_r:vendor_file:s0' > file_contexts
+          mkfs.erofs --file-contexts=file_contexts --force-uid=0 --force-gid=0 -T 0 -zzstd,15 -E fragments -C 32768 candidate.img tree
+          python3 labels.py candidate.img report/v16-labels.tsv u:object_r:vendor_file:s0
+          fsck.erofs --extract=readback candidate.img
+          diff -qr tree readback
+          (cd readback/lib/modules && sha256sum -c ../../../base/payload.sha256 --quiet)
+          (cd readback && find . -type f -print0 | sort -z | xargs -0 sha256sum) > report/tree.sha256
+          bytes=$(stat -c %s candidate.img)
+          test "$bytes" -le 29118464
+          echo "EROFS bytes=$bytes remaining=$((29118464-bytes)) before AVB. Labels 572/572. No hardware test." | tee report/size.txt
+          mv candidate.img report/vendor_dlkm-v16-LAB-UNSIGNED.img
+          (cd report && sha256sum * > ../checks && mv ../checks SHA256SUMS && sha256sum -c SHA256SUMS --quiet)
+          END16
+          python3 audit.py 2>&1 | tee audit.log
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work debian:trixie-slim bash -euo pipefail -c '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends python3 erofs-utils diffutils device-tree-compiler
+            bash pack.sh
+          ' 2>&1 | tee pack.log
+          cat audit.log report/size.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish LAB image and audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v16-EROFS-NOT-FLASHABLE
+          path: report/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Publish diagnostic files
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ingres-v16-diagnostics
+          path: |
+            *.log
+            report/*.tsv
+            report/*.txt
+          if-no-files-found: warn
